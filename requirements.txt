@@ -1,0 +1,12 @@
+ultralytics==8.4.230
+opencv-python==5.1.0.95
+torch==2.15.0+cpu
+torchvision==0.29.2+cpu
+timm==0.9.12
+matplotlib==3.11.2
+pyttsx3==2.99
+scipy==1.17.1
+numpy==2.4.6
+websockets==17.4
+streamlit==1.68.0
+pytest==9.2.0
