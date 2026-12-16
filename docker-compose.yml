@@ -1,0 +1,40 @@
+services:
+  accesslens:
+    build: .
+    container_name: accesslens-studio
+    ports:
+      - "8501:8501"
+      - "8765:8765"
+    environment:
+      - ACCESSLENS_DEVICE=cpu
+      - ACCESSLENS_PRECISION=fp32
+      - ACCESSLENS_LOG_LEVEL=INFO
+    volumes:
+      - ./outputs:/app/outputs
+      - ./logs:/app/logs
+      - ./config:/app/config:ro
+    restart: unless-stopped
+
+  accesslens-gpu:
+    build: .
+    container_name: accesslens-studio-gpu
+    profiles: ["gpu"]
+    ports:
+      - "8501:8501"
+      - "8765:8765"
+    environment:
+      - ACCESSLENS_DEVICE=cuda:0
+      - ACCESSLENS_PRECISION=fp16
+      - ACCESSLENS_LOG_LEVEL=INFO
+    volumes:
+      - ./outputs:/app/outputs
+      - ./logs:/app/logs
+      - ./config:/app/config:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped

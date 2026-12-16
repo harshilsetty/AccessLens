@@ -1,0 +1,54 @@
+pipeline:
+  yolo_weights: yolov8n.pt
+  imgsz: 320
+  conf: 0.20
+  iou: 0.50
+  device: auto
+  precision: fp16
+  process_every: 1
+  skip_depth: 3
+  max_frame_width: 640
+  jpeg_quality: 80
+  overlay_mode: spatial
+  allowed_classes: null
+  reconnect_attempts: 5
+  reconnect_delay_s: 0.5
+  use_model_cache: true
+
+spatial:
+  low_risk_max: 0.35
+  medium_risk_max: 0.65
+  min_corridor_free_ratio: 0.35
+  corridor_top: 0.38
+  corridor_bottom: 0.97
+  enable_velocity_boost: true
+  enable_semantic_weights: true
+
+audio:
+  enabled: true
+  volume: 80
+  rate: 0
+  low_cooldown: 12.0
+  medium_cooldown: 5.0
+  high_cooldown: 1.5
+  no_path_cooldown: 2.0
+
+server:
+  mjpeg_host: 127.0.0.1
+  mjpeg_port: 0
+  mobile_enabled: false
+  mobile_host: 0.0.0.0
+  mobile_port: 8765
+  api_token: null
+
+recording:
+  output_dir: outputs/sessions
+  auto_record: false
+  codec: mp4v
+
+logging:
+  level: INFO
+  json_format: false
+  log_file: logs/accesslens.log
+  max_bytes: 5242880
+  backup_count: 3

@@ -1,0 +1,24 @@
+name: Feature Request
+description: Propose a new perception capability, UI improvement, or API enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow or assistive perception gap does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the API, UI, or pipeline behavior you have in mind.
+    validations:
+      required: true
+  - type: textarea
+    id: performance
+    attributes:
+      label: Latency or safety considerations
+      description: Any expected impact on FPS, VRAM, or assistive alert clarity?

@@ -1,304 +1,406 @@
 import atexit
+import csv
 from html import escape
-import sys
+import io
+import json
 from pathlib import Path
+import socket
+import sys
 import tempfile
+import threading
 
 import cv2
+import qrcode
 import streamlit as st
 import streamlit.components.v1 as components
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(PROJECT_ROOT / 'src'))
-from dashboard_runtime import DashboardRuntime
+SRC_DIR = PROJECT_ROOT / 'src'
+for _path in (str(PROJECT_ROOT), str(SRC_DIR)):
+    if _path in sys.path:
+        sys.path.remove(_path)
+    sys.path.insert(0, _path)
+
+from config import CLASS_PRESETS, RISK_PRESETS, load_config  # noqa: E402
+from dashboard_runtime import DashboardRuntime  # noqa: E402
+from logging_config import configure_logging  # noqa: E402
+from model_cache import default_model_cache  # noqa: E402
+from spatial import SpatialConfig  # noqa: E402
+
+
+_APP_CONFIG = load_config()
+configure_logging(_APP_CONFIG.logging)
+
+_ACTIVE_RUNTIME_LOCK = threading.Lock()
+_ACTIVE_RUNTIME_REF = None
+
+
+def _cleanup_active_runtime():
+    with _ACTIVE_RUNTIME_LOCK:
+        rt = _ACTIVE_RUNTIME_REF
+    if rt is not None:
+        try:
+            rt.stop(timeout=2.0)
+        except Exception:
+            pass
+
+
+if not globals().get('_ACCESSLENS_ATEXIT_REGISTERED'):
+    atexit.register(_cleanup_active_runtime)
+    _ACCESSLENS_ATEXIT_REGISTERED = True
 
 
 st.set_page_config(
-    page_title='AccessLens',
+    page_title='AccessLens · Spatial Perception Studio',
     page_icon='◉',
     layout='wide',
     initial_sidebar_state='expanded',
 )
 
-st.markdown(
-    """
-    <style>
-    :root {
-        --al-bg: #0b0f12;
-        --al-surface: #12181d;
-        --al-surface-2: #172026;
-        --al-border: rgba(255, 255, 255, 0.08);
-        --al-accent: #4fd1c5;
-        --al-text: #eef3f6;
-        --al-muted: #8b9aa5;
-        --al-ok: #34d399;
-        --al-warn: #fbbf24;
-        --al-danger: #f87171;
-    }
 
-    #MainMenu, footer, [data-testid="stDecoration"] { display: none; }
+def _inject_theme(high_contrast: bool):
+    if high_contrast:
+        theme_vars = """
+            --al-bg: #000000;
+            --al-surface: #0a0a0a;
+            --al-surface-2: #141414;
+            --al-border: rgba(255, 255, 255, 0.35);
+            --al-accent: #00f5d4;
+            --al-text: #ffffff;
+            --al-muted: #d1d5db;
+            --al-ok: #4ade80;
+            --al-warn: #fde047;
+            --al-danger: #ff5c5c;
+        """
+    else:
+        theme_vars = """
+            --al-bg: #0b0f12;
+            --al-surface: #12181d;
+            --al-surface-2: #172026;
+            --al-border: rgba(255, 255, 255, 0.08);
+            --al-accent: #4fd1c5;
+            --al-text: #eef3f6;
+            --al-muted: #8b9aa5;
+            --al-ok: #34d399;
+            --al-warn: #fbbf24;
+            --al-danger: #f87171;
+        """
 
-    .stApp {
-        background: radial-gradient(1200px 600px at 15% -10%, rgba(79, 209, 197, 0.07), transparent 60%), var(--al-bg);
-        color: var(--al-text);
-        font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-    }
+    st.markdown(
+        f"""
+        <style>
+        :root {{
+            {theme_vars}
+        }}
 
-    .block-container {
-        padding-top: 1.5rem !important;
-        padding-bottom: 1.5rem !important;
-        max-width: 1440px;
-    }
+        #MainMenu, footer, [data-testid="stDecoration"] {{ display: none; }}
 
-    [data-testid="stSidebar"] {
-        background: #0e1418;
-        border-right: 1px solid var(--al-border);
-    }
+        header[data-testid="stHeader"] {{
+            background: transparent !important;
+            height: 2.4rem !important;
+        }}
 
-    [data-testid="stSidebar"] .block-container {
-        padding-top: 1.25rem !important;
-    }
+        .stApp {{
+            background: radial-gradient(1200px 600px at 15% -10%, rgba(79, 209, 197, 0.07), transparent 60%), var(--al-bg);
+            color: var(--al-text);
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+        }}
 
-    h1, h2, h3, h4 {
-        color: var(--al-text);
-        letter-spacing: -0.025em;
-        font-weight: 600;
-    }
+        .block-container {{
+            padding-top: 2.75rem !important;
+            padding-bottom: 1.35rem !important;
+            max-width: 1480px;
+        }}
 
-    .al-topbar {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 1rem;
-        padding-bottom: 0.9rem;
-        margin-bottom: 1rem;
-        border-bottom: 1px solid var(--al-border);
-    }
+        [data-testid="stSidebar"] {{
+            background: #0e1418;
+            border-right: 1px solid var(--al-border);
+        }}
 
-    .al-brand {
-        display: flex;
-        align-items: center;
-        gap: 0.75rem;
-    }
+        [data-testid="stSidebar"] .block-container {{
+            padding-top: 1.15rem !important;
+        }}
 
-    .al-logo {
-        width: 30px;
-        height: 30px;
-        border-radius: 9px;
-        background: linear-gradient(135deg, rgba(79, 209, 197, 0.25), rgba(79, 209, 197, 0.06));
-        border: 1px solid rgba(79, 209, 197, 0.35);
-        display: grid;
-        place-items: center;
-        color: var(--al-accent);
-        font-size: 0.95rem;
-    }
+        h1, h2, h3, h4 {{
+            color: var(--al-text);
+            letter-spacing: -0.025em;
+            font-weight: 600;
+        }}
 
-    .al-title {
-        font-size: 1.25rem;
-        font-weight: 650;
-        color: var(--al-text);
-        letter-spacing: -0.02em;
-        line-height: 1.1;
-    }
+        .al-topbar {{
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 1rem;
+            padding-bottom: 0.85rem;
+            margin-bottom: 0.95rem;
+            border-bottom: 1px solid var(--al-border);
+            flex-wrap: wrap;
+        }}
 
-    .al-subtitle {
-        font-size: 0.78rem;
-        color: var(--al-muted);
-        margin-top: 2px;
-    }
+        .al-brand {{
+            display: flex;
+            align-items: center;
+            gap: 0.75rem;
+        }}
 
-    .al-pill {
-        display: inline-flex;
-        align-items: center;
-        gap: 0.4rem;
-        padding: 0.26rem 0.68rem;
-        border-radius: 999px;
-        font-size: 0.74rem;
-        font-weight: 550;
-        letter-spacing: 0.03em;
-        background: var(--al-surface);
-        border: 1px solid var(--al-border);
-        color: var(--al-muted);
-        font-variant-numeric: tabular-nums;
-        white-space: nowrap;
-    }
+        .al-logo {{
+            width: 32px;
+            height: 32px;
+            border-radius: 9px;
+            background: linear-gradient(135deg, rgba(79, 209, 197, 0.25), rgba(79, 209, 197, 0.06));
+            border: 1px solid rgba(79, 209, 197, 0.35);
+            display: grid;
+            place-items: center;
+            color: var(--al-accent);
+            font-size: 1rem;
+        }}
 
-    .al-pill-accent {
-        color: var(--al-accent);
-        border-color: rgba(79, 209, 197, 0.3);
-        background: rgba(79, 209, 197, 0.08);
-    }
+        .al-title {{
+            font-size: 1.25rem;
+            font-weight: 650;
+            color: var(--al-text);
+            letter-spacing: -0.02em;
+            line-height: 1.1;
+        }}
 
-    .al-pill-danger {
-        color: var(--al-danger);
-        border-color: rgba(248, 113, 113, 0.35);
-        background: rgba(248, 113, 113, 0.1);
-    }
+        .al-subtitle {{
+            font-size: 0.78rem;
+            color: var(--al-muted);
+            margin-top: 2px;
+        }}
 
-    .al-pill-warn {
-        color: var(--al-warn);
-        border-color: rgba(251, 191, 36, 0.3);
-        background: rgba(251, 191, 36, 0.08);
-    }
+        .al-pill {{
+            display: inline-flex;
+            align-items: center;
+            gap: 0.4rem;
+            padding: 0.25rem 0.68rem;
+            border-radius: 999px;
+            font-size: 0.74rem;
+            font-weight: 550;
+            letter-spacing: 0.03em;
+            background: var(--al-surface);
+            border: 1px solid var(--al-border);
+            color: var(--al-muted);
+            font-variant-numeric: tabular-nums;
+            white-space: nowrap;
+        }}
 
-    .al-card {
-        background: var(--al-surface);
-        border: 1px solid var(--al-border);
-        border-radius: 14px;
-        padding: 0.95rem 1.05rem;
-        margin-bottom: 0.75rem;
-    }
+        .al-pill-accent {{
+            color: var(--al-accent);
+            border-color: rgba(79, 209, 197, 0.35);
+            background: rgba(79, 209, 197, 0.08);
+        }}
 
-    .al-hero-label {
-        font-size: 0.7rem;
-        text-transform: uppercase;
-        letter-spacing: 0.1em;
-        color: var(--al-muted);
-        margin-bottom: 0.3rem;
-    }
+        .al-pill-danger {{
+            color: var(--al-danger);
+            border-color: rgba(248, 113, 113, 0.4);
+            background: rgba(248, 113, 113, 0.12);
+        }}
 
-    .al-hero-value {
-        font-size: 1.35rem;
-        font-weight: 650;
-        letter-spacing: -0.02em;
-        color: var(--al-text);
-    }
+        .al-pill-warn {{
+            color: var(--al-warn);
+            border-color: rgba(251, 191, 36, 0.35);
+            background: rgba(251, 191, 36, 0.08);
+        }}
 
-    .al-hero-desc {
-        font-size: 0.8rem;
-        color: var(--al-muted);
-        margin-top: 0.3rem;
-        line-height: 1.4;
-    }
+        .al-pill-rec {{
+            color: #ff6b6b;
+            border-color: rgba(255, 107, 107, 0.5);
+            background: rgba(255, 107, 107, 0.14);
+        }}
 
-    .al-kpi-grid {
-        display: grid;
-        grid-template-columns: repeat(3, 1fr);
-        gap: 0.55rem;
-        margin-bottom: 0.75rem;
-    }
+        .al-card {{
+            background: var(--al-surface);
+            border: 1px solid var(--al-border);
+            border-radius: 14px;
+            padding: 0.9rem 1.0rem;
+            margin-bottom: 0.72rem;
+        }}
 
-    .al-kpi {
-        background: var(--al-surface);
-        border: 1px solid var(--al-border);
-        border-radius: 12px;
-        padding: 0.7rem 0.8rem;
-    }
+        .al-hero-label {{
+            font-size: 0.7rem;
+            text-transform: uppercase;
+            letter-spacing: 0.1em;
+            color: var(--al-muted);
+            margin-bottom: 0.28rem;
+        }}
 
-    .al-kpi-label {
-        font-size: 0.69rem;
-        text-transform: uppercase;
-        letter-spacing: 0.07em;
-        color: var(--al-muted);
-    }
+        .al-hero-value {{
+            font-size: 1.32rem;
+            font-weight: 650;
+            letter-spacing: -0.02em;
+            color: var(--al-text);
+        }}
 
-    .al-kpi-val {
-        font-size: 1.08rem;
-        font-weight: 600;
-        color: var(--al-text);
-        margin-top: 0.2rem;
-        font-variant-numeric: tabular-nums;
-    }
+        .al-hero-desc {{
+            font-size: 0.8rem;
+            color: var(--al-muted);
+            margin-top: 0.28rem;
+            line-height: 1.4;
+        }}
 
-    .al-bar-row {
-        display: grid;
-        grid-template-columns: 56px 1fr 40px;
-        align-items: center;
-        gap: 0.65rem;
-        margin: 0.42rem 0;
-        font-size: 0.8rem;
-    }
+        .al-kpi-grid {{
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 0.55rem;
+            margin-bottom: 0.72rem;
+        }}
 
-    .al-bar-track {
-        height: 6px;
-        background: rgba(255, 255, 255, 0.06);
-        border-radius: 999px;
-        overflow: hidden;
-    }
+        .al-kpi {{
+            background: var(--al-surface);
+            border: 1px solid var(--al-border);
+            border-radius: 12px;
+            padding: 0.68rem 0.78rem;
+        }}
 
-    .al-bar-fill {
-        height: 100%;
-        border-radius: 999px;
-        background: linear-gradient(90deg, #38b2ac, #4fd1c5);
-    }
+        .al-kpi-label {{
+            font-size: 0.68rem;
+            text-transform: uppercase;
+            letter-spacing: 0.07em;
+            color: var(--al-muted);
+        }}
 
-    .al-event-item {
-        padding: 0.55rem 0.7rem;
-        border-radius: 10px;
-        background: var(--al-surface-2);
-        border: 1px solid var(--al-border);
-        margin-bottom: 0.45rem;
-        font-size: 0.8rem;
-    }
+        .al-kpi-val {{
+            font-size: 1.05rem;
+            font-weight: 600;
+            color: var(--al-text);
+            margin-top: 0.18rem;
+            font-variant-numeric: tabular-nums;
+        }}
 
-    .al-event-top {
-        display: flex;
-        justify-content: space-between;
-        color: var(--al-text);
-        font-weight: 550;
-    }
+        .al-bar-row {{
+            display: grid;
+            grid-template-columns: 56px 1fr 40px;
+            align-items: center;
+            gap: 0.65rem;
+            margin: 0.4rem 0;
+            font-size: 0.8rem;
+        }}
 
-    .al-event-sub {
-        color: var(--al-muted);
-        font-size: 0.74rem;
-        margin-top: 0.18rem;
-    }
+        .al-bar-track {{
+            height: 6px;
+            background: rgba(255, 255, 255, 0.06);
+            border-radius: 999px;
+            overflow: hidden;
+        }}
 
-    .al-empty {
-        min-height: 420px;
-        display: grid;
-        place-items: center;
-        text-align: center;
-        background: var(--al-surface);
-        border: 1px dashed rgba(255, 255, 255, 0.12);
-        border-radius: 14px;
-        color: var(--al-muted);
-        padding: 2rem;
-    }
+        .al-bar-fill {{
+            height: 100%;
+            border-radius: 999px;
+            background: linear-gradient(90deg, #38b2ac, #4fd1c5);
+        }}
 
-    div.stButton > button[kind="primary"] {
-        background: var(--al-accent);
-        border-color: var(--al-accent);
-        color: #071416;
-        font-weight: 650;
-        border-radius: 10px;
-    }
+        .al-event-item {{
+            padding: 0.52rem 0.68rem;
+            border-radius: 10px;
+            background: var(--al-surface-2);
+            border: 1px solid var(--al-border);
+            margin-bottom: 0.42rem;
+            font-size: 0.8rem;
+        }}
 
-    div.stButton > button {
-        border-radius: 10px;
-    }
+        .al-event-top {{
+            display: flex;
+            justify-content: space-between;
+            color: var(--al-text);
+            font-weight: 550;
+        }}
 
-    .stTabs [data-baseweb="tab-list"] {
-        gap: 0.4rem;
-        border-bottom: 1px solid var(--al-border);
-    }
+        .al-event-sub {{
+            color: var(--al-muted);
+            font-size: 0.74rem;
+            margin-top: 0.16rem;
+        }}
 
-    .stTabs [data-baseweb="tab"] {
-        padding: 0.35rem 0.75rem;
-        font-size: 0.82rem;
-        color: var(--al-muted);
-    }
+        .al-empty {{
+            min-height: 430px;
+            display: grid;
+            place-items: center;
+            text-align: center;
+            background: var(--al-surface);
+            border: 1px dashed rgba(255, 255, 255, 0.14);
+            border-radius: 14px;
+            color: var(--al-muted);
+            padding: 2rem;
+        }}
 
-    .stTabs [aria-selected="true"] {
-        color: var(--al-accent) !important;
-    }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
+        div.stButton > button[kind="primary"] {{
+            background: var(--al-accent);
+            border-color: var(--al-accent);
+            color: #071416;
+            font-weight: 650;
+            border-radius: 10px;
+        }}
+
+        div.stButton > button {{
+            border-radius: 10px;
+        }}
+
+        .stTabs [data-baseweb="tab-list"] {{
+            gap: 0.4rem;
+            border-bottom: 1px solid var(--al-border);
+        }}
+
+        .stTabs [data-baseweb="tab"] {{
+            padding: 0.35rem 0.72rem;
+            font-size: 0.82rem;
+            color: var(--al-muted);
+        }}
+
+        .stTabs [aria-selected="true"] {{
+            color: var(--al-accent) !important;
+        }}
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 def _init_state():
     defaults = {
         'accesslens_runtime': None,
-        'audio_enabled': True,
-        'audio_volume': 80,
-        'audio_rate': 0,
+        'audio_enabled': _APP_CONFIG.audio.enabled,
+        'audio_volume': _APP_CONFIG.audio.volume,
+        'audio_rate': _APP_CONFIG.audio.rate,
+        'overlay_mode': _APP_CONFIG.pipeline.overlay_mode.title(),
+        'detection_conf': _APP_CONFIG.pipeline.conf,
+        'risk_preset': 'Balanced',
+        'class_preset': 'All Obstacles',
+        'velocity_boost': _APP_CONFIG.spatial.enable_velocity_boost,
+        'semantic_weights': _APP_CONFIG.spatial.enable_semantic_weights,
+        'high_contrast': False,
+        'mobile_enabled': _APP_CONFIG.server.mobile_enabled,
+        'auto_record': _APP_CONFIG.recording.auto_record,
         'last_dashboard_error': None,
+        'last_snapshot_bytes': None,
+        'last_snapshot_path': None,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = value
+
+
+def _get_lan_ip() -> str:
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(0.2)
+        sock.connect(('8.8.8.8', 80))
+        ip = sock.getsockname()[0]
+        sock.close()
+        return ip
+    except Exception:
+        return '127.0.0.1'
+
+
+def _make_qr_png(url: str) -> bytes:
+    qr = qrcode.QRCode(version=2, box_size=6, border=2)
+    qr.add_data(url)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color='#0f172a', back_color='white')
+    buf = io.BytesIO()
+    img.save(buf, format='PNG')
+    return buf.getvalue()
 
 
 def _make_uploaded_video(uploaded):
@@ -322,6 +424,16 @@ def _encode_preview_jpeg(frame, frame_count):
     return data
 
 
+def _build_spatial_config(risk_preset: str, velocity_boost: bool, semantic_weights: bool) -> SpatialConfig:
+    low, med = RISK_PRESETS.get(risk_preset, (0.35, 0.65))
+    return SpatialConfig(
+        low_risk_max=low,
+        medium_risk_max=med,
+        enable_velocity_boost=bool(velocity_boost),
+        enable_semantic_weights=bool(semantic_weights),
+    )
+
+
 def _render_stream_status(runtime, initial_snapshot):
     snapshot = runtime.snapshot(include_frame=False) if runtime is not None else initial_snapshot
     state = snapshot['state']
@@ -342,17 +454,20 @@ def _render_stream_status(runtime, initial_snapshot):
     )
     frame_count = snapshot.get('frame_count') or 0
     fps_val = snapshot.get('fps') or 0.0
+    rec_info = snapshot.get('recording') or {}
+    rec_badge = '<span class="al-pill al-pill-rec">● REC</span> ' if rec_info.get('active') else ''
+    mode_badge = f'<span class="al-pill">{escape(str(snapshot.get("overlay_mode", "spatial")).upper())}</span> '
     stats_html = (
-        f'<span class="al-pill">{frame_count} frames · {fps_val:.1f} FPS</span>'
+        f'{rec_badge}{mode_badge}<span class="al-pill">{frame_count} frames · {fps_val:.1f} FPS</span>'
         if frame_count else
-        '<span class="al-pill">Experimental · Not a safety aid</span>'
+        f'{rec_badge}<span class="al-pill">Experimental · Not a safety aid</span>'
     )
 
     st.markdown(
         f"""
-        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.65rem;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;margin-bottom:0.65rem;flex-wrap:wrap;">
             <span class="{pill_cls}">● {escape(state_label)}</span>
-            {stats_html}
+            <div style="display:flex;gap:0.4rem;align-items:center;flex-wrap:wrap;">{stats_html}</div>
         </div>
         """,
         unsafe_allow_html=True,
@@ -379,7 +494,7 @@ def _render_mjpeg_player(mjpeg_port):
           img.src = 'http://' + host + ':{int(mjpeg_port)}/stream.mjpg';
         </script>
         """,
-        height=495,
+        height=505,
     )
 
 
@@ -398,7 +513,7 @@ def _render_video_header_and_feed(runtime, initial_snapshot):
             <div class="al-empty">
                 <div>
                     <div style="font-size:1rem;font-weight:600;color:#eef3f6;margin-bottom:0.3rem;">Ready to perceive</div>
-                    <div style="font-size:0.84rem;">Choose a webcam or video file in the sidebar and press <b>Start</b>.</div>
+                    <div style="font-size:0.84rem;">Choose a webcam, video file, or RTSP stream in the sidebar and press <b>Start</b>.</div>
                 </div>
             </div>
             """,
@@ -407,11 +522,24 @@ def _render_video_header_and_feed(runtime, initial_snapshot):
     return state
 
 
+def _events_to_csv(events) -> str:
+    buf = io.StringIO()
+    fieldnames = ['timestamp', 'object', 'zone', 'risk', 'direction', 'priority', 'alert', 'spoken_alert']
+    writer = csv.DictWriter(buf, fieldnames=fieldnames, extrasaction='ignore')
+    writer.writeheader()
+    for ev in events:
+        writer.writerow(ev)
+    return buf.getvalue()
+
+
 def _render_insights_panel(runtime, initial_snapshot):
     snapshot = runtime.snapshot(include_frame=False) if runtime is not None else initial_snapshot
     scene = snapshot.get('scene')
     audio_status = snapshot.get('audio_status') or {}
     device_status = snapshot.get('device_status') or {}
+    telemetry = snapshot.get('telemetry') or {}
+    recording = snapshot.get('recording') or {}
+    mobile_status = snapshot.get('mobile_status') or {}
     state = snapshot['state']
 
     if not scene:
@@ -420,7 +548,7 @@ def _render_insights_panel(runtime, initial_snapshot):
             <div class="al-card">
                 <div class="al-hero-label">Spatial guidance</div>
                 <div class="al-hero-value">Waiting for frames</div>
-                <div class="al-hero-desc">Candidate corridor, object risk, and audio alerts appear here once processing starts.</div>
+                <div class="al-hero-desc">Candidate corridor, object risk, telemetry, and alerts appear here once processing starts.</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -490,7 +618,9 @@ def _render_insights_panel(runtime, initial_snapshot):
         bars_html.append('</div>')
         st.markdown(''.join(bars_html), unsafe_allow_html=True)
 
-    tab_objects, tab_events, tab_system = st.tabs(('Objects', 'Events', 'System'))
+    tab_objects, tab_events, tab_telemetry, tab_system = st.tabs(
+        ('Objects', 'Events', 'Telemetry', 'System')
+    )
 
     with tab_objects:
         objects = (scene.get('objects') or []) if scene else []
@@ -498,12 +628,14 @@ def _render_insights_panel(runtime, initial_snapshot):
             rows = [
                 {
                     'Object': obj.get('class_name', 'object'),
+                    'Track': f"#{obj['track_id']}" if obj.get('track_id') is not None else '—',
                     'Zone': obj.get('zone', '—'),
                     'Risk': obj.get('risk_level', '—'),
                     'Depth': (
                         obj.get('relative_proximity', '').replace('_IN_FRAME', '').title()
                         or 'N/A'
                     ),
+                    'Motion': 'Approaching' if obj.get('approaching') else 'Steady',
                 }
                 for obj in objects
             ]
@@ -516,6 +648,25 @@ def _render_insights_panel(runtime, initial_snapshot):
         if not events:
             st.caption('Scene events will appear as surroundings change.')
         else:
+            dl_c1, dl_c2 = st.columns(2)
+            with dl_c1:
+                st.download_button(
+                    'Export JSON',
+                    data=json.dumps(events, indent=2),
+                    file_name='accesslens_events.json',
+                    mime='application/json',
+                    key='dl_events_json',
+                    width='stretch',
+                )
+            with dl_c2:
+                st.download_button(
+                    'Export CSV',
+                    data=_events_to_csv(events),
+                    file_name='accesslens_events.csv',
+                    mime='text/csv',
+                    key='dl_events_csv',
+                    width='stretch',
+                )
             items = []
             for event in events[:8]:
                 title = ' · '.join(
@@ -537,25 +688,86 @@ def _render_insights_panel(runtime, initial_snapshot):
                 )
             st.markdown(''.join(items), unsafe_allow_html=True)
 
-    with tab_system:
+    with tab_telemetry:
+        fps_hist = telemetry.get('fps_history') or []
+        if fps_hist:
+            st.caption('Real-time Throughput (FPS)')
+            st.line_chart({'FPS': fps_hist}, height=150)
+
+        stages = telemetry.get('stages') or {}
+        if stages:
+            stage_rows = [
+                {
+                    'Stage': stage_name.title(),
+                    'Mean (ms)': f"{stats.get('mean_ms', 0.0):.2f}",
+                    'p95 (ms)': f"{stats.get('p95_ms', 0.0):.2f}",
+                    'Samples': stats.get('count', 0),
+                }
+                for stage_name, stats in stages.items()
+                if stats.get('count', 0) > 0
+            ]
+            if stage_rows:
+                st.dataframe(stage_rows, hide_index=True, width='stretch')
+
+        sys_metrics = telemetry.get('system') or {}
+        vram = sys_metrics.get('gpu_vram_allocated_mb')
+        vram_str = f'{vram:.1f} MB' if vram is not None else 'N/A'
+        api_url = snapshot.get('api_url')
+        endpoints_html = (
+            f'<div><span style="color:var(--al-muted);">Health / Metrics:</span> '
+            f'<a href="{escape(api_url)}/health" target="_blank" style="color:var(--al-accent);">/health</a> · '
+            f'<a href="{escape(api_url)}/metrics" target="_blank" style="color:var(--al-accent);">/metrics</a></div>'
+            if api_url else ''
+        )
         st.markdown(
             f"""
-            <div class="al-card" style="font-size:0.82rem;line-height:1.7;">
+            <div class="al-card" style="font-size:0.8rem;line-height:1.65;">
+                <div><span style="color:var(--al-muted);">CPU:</span> {sys_metrics.get('cpu_percent', 0.0):.1f}% · <span style="color:var(--al-muted);">RAM:</span> {sys_metrics.get('rss_mb', 0.0):.1f} MB · <span style="color:var(--al-muted);">VRAM:</span> {escape(vram_str)}</div>
+                <div><span style="color:var(--al-muted);">Processed:</span> {telemetry.get('frames_processed', 0)} · <span style="color:var(--al-muted);">Dropped:</span> {telemetry.get('frames_dropped', 0)} · <span style="color:var(--al-muted);">Reconnects:</span> {telemetry.get('reconnects', 0)}</div>
+                {endpoints_html}
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    with tab_system:
+        cache_stats = default_model_cache.stats()
+        gyro = mobile_status.get('gyro') or {}
+        mobile_line = (
+            f"<div><span style=\"color:var(--al-muted);\">Mobile clients:</span> {mobile_status.get('connected_clients', 0)} "
+            f"(Gyro R:{gyro.get('roll', 0):.0f}° P:{gyro.get('pitch', 0):.0f}° Y:{gyro.get('yaw', 0):.0f}°)</div>"
+            if mobile_status.get('running') else ''
+        )
+        rec_line = (
+            f"<div><span style=\"color:var(--al-muted);\">Recording:</span> <code>{escape(str(recording.get('session_dir')))}</code> ({recording.get('frames_recorded', 0)} frames)</div>"
+            if recording.get('session_dir') else ''
+        )
+        st.markdown(
+            f"""
+            <div class="al-card" style="font-size:0.8rem;line-height:1.7;">
                 <div><span style="color:var(--al-muted);">YOLO:</span> <code>{escape(str(device_status.get('yolo', 'not started')))}</code></div>
                 <div><span style="color:var(--al-muted);">MiDaS:</span> <code>{escape(str(device_status.get('depth', 'not started')))}</code></div>
                 <div><span style="color:var(--al-muted);">CUDA:</span> {'Active' if device_status.get('cuda_available') else 'CPU path'}</div>
+                <div><span style="color:var(--al-muted);">Model cache:</span> {cache_stats['detectors_cached']} det / {cache_stats['depths_cached']} depth (hits: {cache_stats['hits']})</div>
                 <div><span style="color:var(--al-muted);">Last spoken:</span> {escape(str(audio_status.get('last_spoken') or 'None'))}</div>
+                {rec_line}
+                {mobile_line}
                 <div><span style="color:var(--al-muted);">State:</span> {escape(state.upper())}</div>
             </div>
             """,
             unsafe_allow_html=True,
         )
+        if st.button('Clear Model Cache', key='clear_model_cache_btn', width='stretch'):
+            default_model_cache.clear()
+            st.toast('Model cache cleared')
         if audio_status.get('error'):
             st.error(audio_status['error'])
 
 
 def main():
     _init_state()
+    _inject_theme(st.session_state.high_contrast)
+
     runtime = st.session_state.accesslens_runtime
     snapshot = runtime.snapshot(include_frame=False) if runtime is not None else {
         'state': 'idle',
@@ -577,19 +789,29 @@ def main():
         'fps': 0.0,
         'mjpeg_port': None,
         'device_status': {'yolo': 'not started', 'depth': 'not started'},
+        'telemetry': {},
+        'overlay_mode': st.session_state.overlay_mode.lower(),
+        'recording': {'active': False, 'session_dir': None, 'frames_recorded': 0, 'events_recorded': 0},
+        'mobile_status': {'running': False, 'connected_clients': 0, 'gyro': {'roll': 0, 'pitch': 0, 'yaw': 0}},
+        'api_url': None,
+        'conf': st.session_state.detection_conf,
     }
 
+    dev_yolo = (snapshot.get('device_status') or {}).get('yolo', 'idle')
     st.markdown(
-        """
+        f"""
         <div class="al-topbar">
             <div class="al-brand">
                 <div class="al-logo">◉</div>
                 <div>
                     <div class="al-title">AccessLens</div>
-                    <div class="al-subtitle">Real-time assistive perception</div>
+                    <div class="al-subtitle">Real-time assistive spatial perception studio</div>
                 </div>
             </div>
-            <span class="al-pill">Experimental · Not a safety aid</span>
+            <div style="display:flex;gap:0.45rem;align-items:center;flex-wrap:wrap;">
+                <span class="al-pill al-pill-accent">{escape(str(dev_yolo))} · {snapshot.get('fps', 0.0):.1f} FPS</span>
+                <span class="al-pill">Experimental · Not a safety aid</span>
+            </div>
         </div>
         """,
         unsafe_allow_html=True,
@@ -597,18 +819,58 @@ def main():
 
     with st.sidebar:
         st.markdown('#### Source')
-        input_kind = st.radio('Input', ('Webcam', 'Video file'), label_visibility='collapsed')
+        input_kind = st.radio(
+            'Input',
+            ('Webcam', 'Video file', 'IP / RTSP Stream'),
+            label_visibility='collapsed',
+        )
+        stream_valid = True
         if input_kind == 'Webcam':
             camera_index = st.selectbox('Camera index', (0, 1, 2, 3), index=0)
             uploaded_video = None
             source = int(camera_index)
-        else:
+        elif input_kind == 'Video file':
             uploaded_video = st.file_uploader(
                 'Video file',
                 type=('mp4', 'avi', 'mov', 'mkv', 'webm'),
                 label_visibility='collapsed',
             )
             source = None
+        else:
+            uploaded_video = None
+            rtsp_url = st.text_input(
+                'Stream URL',
+                placeholder='rtsp://user:pass@192.168.1.50:554/stream',
+            ).strip()
+            stream_valid = rtsp_url.lower().startswith(('rtsp://', 'rtsps://', 'http://', 'https://'))
+            if rtsp_url and not stream_valid:
+                st.caption('URL must start with rtsp://, http://, or https://')
+            source = rtsp_url or None
+
+        st.markdown('#### View & Detection')
+        overlay_choice = st.selectbox(
+            'Overlay mode',
+            ('Spatial', 'Depth', 'Split', 'Minimal'),
+            key='overlay_mode',
+        )
+        detection_conf = st.slider(
+            'Confidence threshold',
+            min_value=0.10,
+            max_value=0.90,
+            step=0.05,
+            key='detection_conf',
+        )
+        risk_preset = st.selectbox(
+            'Risk profile',
+            tuple(RISK_PRESETS.keys()),
+            key='risk_preset',
+        )
+        class_preset = st.selectbox(
+            'Target classes',
+            tuple(CLASS_PRESETS.keys()),
+            key='class_preset',
+        )
+        high_contrast = st.toggle('High-contrast UI', key='high_contrast')
 
         st.markdown('#### Audio')
         audio_enabled = st.toggle('Speech alerts', key='audio_enabled')
@@ -626,37 +888,60 @@ def main():
             key='audio_rate',
             disabled=not audio_enabled,
         )
+        if st.button('Test Alert', width='stretch', disabled=runtime is None):
+            if runtime is not None:
+                runtime.trigger_test_alert()
+
+        with st.expander('Mobile Companion', expanded=False):
+            mobile_enabled = st.toggle('Enable Mobile WebSocket Server', key='mobile_enabled')
+            if runtime is not None and snapshot.get('mjpeg_port') and mobile_enabled:
+                lan_ip = _get_lan_ip()
+                mobile_url = f"http://{lan_ip}:{snapshot['mjpeg_port']}/mobile"
+                st.code(mobile_url, language=None)
+                st.image(_make_qr_png(mobile_url), width=150, caption='Scan on phone (same Wi-Fi)')
 
         with st.expander('Advanced pipeline', expanded=False):
-            model_weights = st.text_input('YOLO weights', value='yolov8n.pt')
+            model_weights = st.text_input('YOLO weights', value=_APP_CONFIG.pipeline.yolo_weights)
             inference_size = st.select_slider(
                 'Inference size',
                 options=(320, 416, 512, 640),
-                value=320,
+                value=_APP_CONFIG.pipeline.imgsz,
             )
+            device_choice = st.selectbox('Compute device', ('auto', 'cuda:0', 'cpu'), index=0)
+            precision_choice = st.selectbox('Precision', ('fp16', 'fp32'), index=0)
             process_every = st.number_input(
                 'Analyze every Nth frame',
                 min_value=1,
                 max_value=10,
-                value=1,
+                value=_APP_CONFIG.pipeline.process_every,
             )
             depth_every = st.number_input(
                 'Depth every Nth frame',
                 min_value=1,
                 max_value=30,
-                value=3,
+                value=_APP_CONFIG.pipeline.skip_depth,
             )
+            velocity_boost = st.toggle('Approach velocity boost', key='velocity_boost')
+            semantic_weights = st.toggle('Semantic hazard weights', key='semantic_weights')
+            use_model_cache = st.toggle('Reuse GPU model cache', value=_APP_CONFIG.pipeline.use_model_cache)
+            auto_record = st.toggle('Auto-record sessions', key='auto_record')
 
         st.markdown('---')
         active = snapshot['state'] in ('loading', 'running', 'paused', 'stopping')
         is_paused = snapshot['state'] == 'paused' or bool(snapshot.get('paused'))
+        start_disabled = active or (
+            input_kind == 'Video file' and uploaded_video is None
+        ) or (
+            input_kind == 'IP / RTSP Stream' and (not source or not stream_valid)
+        )
+
         start_col, pause_col, stop_col = st.columns(3)
         with start_col:
             start_clicked = st.button(
                 'Start',
                 type='primary',
                 width='stretch',
-                disabled=active or (input_kind == 'Video file' and uploaded_video is None),
+                disabled=start_disabled,
             )
         with pause_col:
             pause_clicked = st.button(
@@ -671,6 +956,21 @@ def main():
                 disabled=runtime is None or not active,
             )
 
+        rec_col, snap_col = st.columns(2)
+        is_recording = bool((snapshot.get('recording') or {}).get('active'))
+        with rec_col:
+            rec_clicked = st.button(
+                'Stop Rec' if is_recording else 'Record',
+                width='stretch',
+                disabled=runtime is None or snapshot['state'] not in ('running', 'paused'),
+            )
+        with snap_col:
+            snap_clicked = st.button(
+                'Snapshot',
+                width='stretch',
+                disabled=runtime is None or snapshot.get('frame_count', 0) == 0,
+            )
+
         if start_clicked:
             temporary_path = None
             try:
@@ -679,7 +979,13 @@ def main():
                     source = _make_uploaded_video(uploaded_video)
                     temporary_path = source
                     temporary_source = True
-                runtime = DashboardRuntime(
+                with _ACTIVE_RUNTIME_LOCK:
+                    prev_rt = _ACTIVE_RUNTIME_REF
+                if prev_rt is not None and prev_rt is not runtime:
+                    prev_rt.stop(timeout=2.0)
+
+                spatial_cfg = _build_spatial_config(risk_preset, velocity_boost, semantic_weights)
+                new_runtime = DashboardRuntime(
                     source=source,
                     yolo_weights=model_weights,
                     imgsz=int(inference_size),
@@ -689,11 +995,30 @@ def main():
                     audio_volume=int(audio_volume),
                     audio_rate=int(audio_rate),
                     source_is_temporary=temporary_source,
+                    conf=float(detection_conf),
+                    device=device_choice,
+                    precision=precision_choice,
+                    allowed_classes=CLASS_PRESETS.get(class_preset),
+                    overlay_mode=overlay_choice.lower(),
+                    spatial_config=spatial_cfg,
+                    use_model_cache=bool(use_model_cache),
+                    mjpeg_host=_APP_CONFIG.server.mjpeg_host,
+                    mjpeg_port=_APP_CONFIG.server.mjpeg_port,
+                    api_token=_APP_CONFIG.server.api_token,
+                    mobile_enabled=bool(mobile_enabled),
+                    mobile_host=_APP_CONFIG.server.mobile_host,
+                    mobile_port=_APP_CONFIG.server.mobile_port,
+                    reconnect_attempts=_APP_CONFIG.pipeline.reconnect_attempts,
+                    reconnect_delay_s=_APP_CONFIG.pipeline.reconnect_delay_s,
+                    recording_dir=_APP_CONFIG.recording.output_dir,
+                    auto_record=bool(auto_record),
                 )
-                runtime.start()
-                atexit.register(runtime.stop)
-                st.session_state.accesslens_runtime = runtime
+                new_runtime.start()
+                with _ACTIVE_RUNTIME_LOCK:
+                    globals()['_ACTIVE_RUNTIME_REF'] = new_runtime
+                st.session_state.accesslens_runtime = new_runtime
                 st.session_state.last_dashboard_error = None
+                st.session_state.last_snapshot_bytes = None
                 st.rerun()
             except Exception as exc:
                 if temporary_path is not None:
@@ -706,11 +1031,21 @@ def main():
             st.rerun()
 
         if stop_clicked and runtime is not None:
-            runtime.stop(timeout=0.1)
+            runtime.stop(timeout=0.5)
             st.rerun()
 
+        if rec_clicked and runtime is not None:
+            runtime.set_recording(not is_recording)
+            st.rerun()
+
+        if snap_clicked and runtime is not None:
+            jpeg_data, saved_path = runtime.capture_snapshot(save_to_disk=True)
+            st.session_state.last_snapshot_bytes = jpeg_data
+            st.session_state.last_snapshot_path = str(saved_path) if saved_path else None
+
     if runtime is not None:
-        current_controls = runtime.snapshot(include_frame=False)['audio_status']
+        current_snap = runtime.snapshot(include_frame=False)
+        current_controls = current_snap['audio_status']
         if (
             current_controls.get('enabled') != bool(audio_enabled)
             or runtime.audio_volume != int(audio_volume)
@@ -721,7 +1056,18 @@ def main():
                 volume=int(audio_volume),
                 rate=int(audio_rate),
             )
-            snapshot = runtime.snapshot(include_frame=False)
+        if current_snap.get('overlay_mode') != overlay_choice.lower():
+            runtime.set_overlay_mode(overlay_choice.lower())
+        target_classes = CLASS_PRESETS.get(class_preset)
+        if abs(float(current_snap.get('conf', 0.2)) - float(detection_conf)) > 1e-4 or runtime.allowed_classes != target_classes:
+            runtime.set_detection_controls(
+                conf=float(detection_conf),
+                allowed_classes=target_classes,
+            )
+        desired_spatial = _build_spatial_config(risk_preset, velocity_boost, semantic_weights)
+        if runtime.spatial_config != desired_spatial:
+            runtime.set_spatial_config(desired_spatial)
+        snapshot = runtime.snapshot(include_frame=False)
 
     active_session = snapshot['state'] in ('loading', 'running', 'paused', 'stopping')
     feed_column, insight_column = st.columns([1.75, 1], gap='large')
@@ -750,6 +1096,20 @@ def main():
                     '<div class="al-empty">Starting GPU pipeline and live video stream…</div>',
                     unsafe_allow_html=True,
                 )
+
+            if st.session_state.last_snapshot_bytes:
+                sc1, sc2 = st.columns([2, 1])
+                with sc1:
+                    st.caption(f"Snapshot saved: {st.session_state.last_snapshot_path or 'in memory'}")
+                with sc2:
+                    st.download_button(
+                        'Download Snapshot',
+                        data=st.session_state.last_snapshot_bytes,
+                        file_name='accesslens_snapshot.jpg',
+                        mime='image/jpeg',
+                        key='dl_latest_snapshot',
+                        width='stretch',
+                    )
         with insight_column:
             @st.fragment(run_every=0.75)
             def _live_insights_fragment():
@@ -759,6 +1119,14 @@ def main():
     else:
         with feed_column:
             _render_video_header_and_feed(runtime, snapshot)
+            if st.session_state.last_snapshot_bytes:
+                st.download_button(
+                    'Download Last Snapshot',
+                    data=st.session_state.last_snapshot_bytes,
+                    file_name='accesslens_snapshot.jpg',
+                    mime='image/jpeg',
+                    key='dl_idle_snapshot',
+                )
         with insight_column:
             _render_insights_panel(runtime, snapshot)
 

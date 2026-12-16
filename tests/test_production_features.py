@@ -1,0 +1,219 @@
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+from dashboard_runtime import DashboardRuntime
+import detection
+from model_cache import ModelCache
+from spatial import SpatialConfig, SpatialIntelligence
+from tracker import TrackerManager
+from viz import draw_overlay
+
+
+def test_model_cache_hits_and_live_updates():
+    created = []
+
+    class DummyDetector:
+        def __init__(self, weights, imgsz, conf, **_kwargs):
+            self.weights = weights
+            self.imgsz = imgsz
+            self.conf = conf
+            self.classes = None
+            created.append(self)
+
+        def set_conf(self, conf):
+            self.conf = conf
+
+        def set_allowed_classes(self, classes):
+            self.classes = classes
+
+    class DummyDepth:
+        def __init__(self, device=None):
+            self.device = device
+
+    cache = ModelCache(detector_factory=DummyDetector, depth_factory=DummyDepth)
+    d1 = cache.get_detector('yolov8n.pt', 320, conf=0.2, allowed_classes=['person'])
+    d2 = cache.get_detector('yolov8n.pt', 320, conf=0.5, allowed_classes=['chair'])
+    assert d1 is d2
+    assert len(created) == 1
+    assert d2.conf == 0.5
+    assert d2.classes == ['chair']
+
+    m1 = cache.get_depth_estimator()
+    m2 = cache.get_depth_estimator()
+    assert m1 is m2
+    stats = cache.stats()
+    assert stats['hits'] == 2
+    assert stats['misses'] == 2
+    cache.clear()
+    assert cache.stats()['detectors_cached'] == 0
+
+
+def test_detector_vectorized_boxes_and_class_filtering(monkeypatch):
+    class FakeVectorBoxes:
+        def __init__(self):
+            self.xyxy = torch.tensor([[1.0, 2.0, 20.0, 30.0], [5.0, 6.0, 40.0, 50.0]])
+            self.conf = torch.tensor([0.9, 0.85])
+            self.cls = torch.tensor([0, 56])
+
+        def __len__(self):
+            return 2
+
+    class FakeYOLO:
+        names = {0: 'person', 56: 'chair'}
+
+        def __init__(self, _w):
+            pass
+
+        def __call__(self, _frame, **_kwargs):
+            return [SimpleNamespace(boxes=FakeVectorBoxes())]
+
+    monkeypatch.setattr(detection, 'YOLO', FakeYOLO)
+    monkeypatch.setattr(detection.torch.cuda, 'is_available', lambda: False)
+    det = detection.YoloDetector('test.pt', conf=0.25, allowed_classes=['person'])
+    res = det.detect(np.zeros((64, 64, 3), dtype=np.uint8))
+    assert len(res) == 1
+    assert res[0][5] == 0
+
+    det.set_allowed_classes(None)
+    assert len(det.detect(np.zeros((64, 64, 3), dtype=np.uint8))) == 2
+
+
+def test_tracker_isolated_ids_and_spatial_velocity_semantic_boost():
+    t1 = TrackerManager()
+    t2 = TrackerManager()
+    t1.update([[10, 10, 50, 50, 0.9, 0]], frame_idx=1)
+    tracks1 = t1.update([[10, 10, 50, 50, 0.9, 0]], frame_idx=2)
+    t2.update([[10, 10, 50, 50, 0.9, 0]], frame_idx=1)
+    tracks2 = t2.update([[8, 12, 54, 58, 0.9, 0]], frame_idx=2)
+    assert tracks1[0]['id'] == 0
+    assert tracks2[0]['id'] == 0
+    assert tracks2[0]['area_growth'] > 0
+
+    base_engine = SpatialIntelligence(SpatialConfig(enable_velocity_boost=False, enable_semantic_weights=False))
+    boosted_engine = SpatialIntelligence(SpatialConfig(enable_velocity_boost=True, enable_semantic_weights=True))
+    depth = np.full((100, 300), 5.0, dtype=np.float32)
+    dets = [{'bbox': [8, 12, 54, 58], 'confidence': 0.85, 'class_id': 0, 'class_name': 'person'}]
+
+    base_res = base_engine.analyze((100, 300, 3), dets, depth, tracks=tracks2, depth_version=1)
+    boosted_res = boosted_engine.analyze((100, 300, 3), dets, depth, tracks=tracks2, depth_version=1)
+    assert boosted_res['objects'][0]['approaching'] is True
+    assert boosted_res['objects'][0]['risk_score'] > base_res['objects'][0]['risk_score']
+
+
+def test_viz_overlay_modes():
+    frame = np.zeros((100, 200, 3), dtype=np.uint8)
+    depth = np.tile(np.linspace(1.0, 10.0, 200, dtype=np.float32), (100, 1))
+    scene = SpatialIntelligence().analyze(
+        frame.shape,
+        [{'bbox': [60, 20, 130, 80], 'confidence': 0.9, 'class_id': 0, 'class_name': 'person'}],
+        depth,
+    )
+    depth_vis = draw_overlay(frame, scene['objects'], spatial=scene, overlay_mode='depth', depth_map=depth)
+    split_vis = draw_overlay(frame, scene['objects'], spatial=scene, overlay_mode='split', depth_map=depth, fps=50.0)
+    min_vis = draw_overlay(frame, scene['objects'], spatial=scene, overlay_mode='minimal', fps=50.0)
+    assert depth_vis.shape == (100, 200, 3)
+    assert split_vis.shape == (100, 400, 3)
+    assert min_vis.shape == (100, 200, 3)
+
+
+def test_dashboard_runtime_live_controls_and_stream_reconnect(tmp_path):
+    class FlakyStreamCapture:
+        attempts = 0
+
+        def __init__(self, _src):
+            FlakyStreamCapture.attempts += 1
+            self.call_num = FlakyStreamCapture.attempts
+            self.reads = 0
+
+        def isOpened(self):
+            return True
+
+        def read(self):
+            self.reads += 1
+            if self.call_num == 1 and self.reads == 1:
+                return True, np.zeros((90, 300, 3), dtype=np.uint8)
+            if self.call_num == 1:
+                return False, None  # Trigger reconnect on attempt 2
+            if self.call_num == 2 and self.reads == 1:
+                return True, np.zeros((90, 300, 3), dtype=np.uint8)
+            return False, None
+
+        def release(self):
+            pass
+
+    class StubDetector:
+        device = 'cpu'
+        model = SimpleNamespace(names={0: 'chair'})
+
+        def __init__(self, **_kw):
+            self.conf = 0.2
+            self.classes = None
+
+        def set_conf(self, conf):
+            self.conf = conf
+
+        def set_allowed_classes(self, classes):
+            self.classes = classes
+
+        def detect(self, _frame):
+            return [[100, 20, 200, 85, 0.9, 0]]
+
+    class StubDepth:
+        device = 'cpu'
+
+        def estimate(self, frame, _boxes):
+            return np.ones(frame.shape[:2], dtype=np.float32)
+
+    class StubSpeaker:
+        def speak(self, *_a, **_kw):
+            return True
+
+        def status(self):
+            return {'state': 'ready', 'last_spoken': None, 'last_spoken_priority': None, 'queued': 0, 'error': None}
+
+        def stop(self):
+            pass
+
+    runtime = DashboardRuntime(
+        source='http://example.invalid/live.mjpg',
+        detector_factory=StubDetector,
+        depth_factory=StubDepth,
+        speaker_factory=StubSpeaker,
+        capture_factory=FlakyStreamCapture,
+        reconnect_attempts=1,
+        reconnect_delay_s=0.01,
+        recording_dir=str(tmp_path / 'sessions'),
+    )
+    assert runtime.set_overlay_mode('split') == 'split'
+    assert runtime.handle_api_control({'action': 'set_conf', 'conf': 0.55})['conf'] == 0.55
+    runtime.start()
+    runtime._thread.join(timeout=5)
+    assert not runtime._thread.is_alive()
+
+    snap = runtime.snapshot()
+    assert snap['telemetry']['reconnects'] >= 1
+    assert snap['frame_count'] == 2
+
+
+def test_src_utils_import_not_shadowed_by_foreign_utils(tmp_path, monkeypatch):
+    import importlib
+
+    foreign_dir = tmp_path / 'foreign_midas'
+    foreign_dir.mkdir()
+    (foreign_dir / 'utils.py').write_text('def unrelated():\n    return 1\n', encoding='utf-8')
+
+    monkeypatch.syspath_prepend(str(foreign_dir))
+    monkeypatch.delitem(sys.modules, 'utils', raising=False)
+    import src.spatial as pkg_spatial
+    reloaded = importlib.reload(pkg_spatial)
+    assert callable(reloaded.iou)
+
+    import spatial as top_spatial
+    reloaded_top = importlib.reload(top_spatial)
+    assert callable(reloaded_top.iou)
+

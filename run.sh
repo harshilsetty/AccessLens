@@ -1,5 +1,8 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
+
 VIDEO=${1:-data/demo.mp4}
 YOLO=${2:-yolov8n.pt}
-OUT=${3:-output/out.mp4}
-python3 src/main.py --video "$VIDEO" --yolo "$YOLO" --output "$OUT" --imgsz 320 --skip_depth 5 --no-show
+OUT=${3:-outputs/out.mp4}
+
+python3 src/main.py --config config/default.yaml --video "$VIDEO" --yolo "$YOLO" --output "$OUT" --no-show

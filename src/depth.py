@@ -60,6 +60,31 @@ def _ensure_checkout(repository, revision, destination):
     return destination
 
 
+def colorize_depth(depth_map, colormap=cv2.COLORMAP_INFERNO):
+    """Convert a 2D relative inverse-depth map into a false-color BGR visualization."""
+    if depth_map is None:
+        return None
+    arr = np.asarray(depth_map, dtype=np.float32)
+    if arr.ndim != 2 or arr.size == 0:
+        return None
+    valid = np.isfinite(arr) & (arr > 0)
+    if not valid.any():
+        return np.zeros((arr.shape[0], arr.shape[1], 3), dtype=np.uint8)
+    valid_vals = arr[valid]
+    lo = float(np.percentile(valid_vals, 2))
+    hi = float(np.percentile(valid_vals, 98))
+    if hi <= lo:
+        norm = np.full(arr.shape, 128, dtype=np.uint8)
+        norm[~valid] = 0
+    else:
+        scaled = np.clip((arr - lo) / (hi - lo), 0.0, 1.0)
+        scaled[~valid] = 0.0
+        norm = (scaled * 255.0).astype(np.uint8)
+    colored = cv2.applyColorMap(norm, colormap)
+    colored[~valid] = 0
+    return colored
+
+
 class DepthEstimator:
     """MiDaS Small relative inverse-depth estimator (larger values are closer)."""
 
@@ -90,7 +115,7 @@ class DepthEstimator:
             )
             torch.hub.set_dir(str(hub_dir))
             if str(midas_source) not in sys.path:
-                sys.path.insert(0, str(midas_source))
+                sys.path.append(str(midas_source))
 
             from midas.midas_net_custom import MidasNet_small
 
@@ -149,6 +174,15 @@ class DepthEstimator:
                 'Unable to load MiDaS Small from pinned upstream revision '
                 f'{MIDAS_REVISION}: {exc}'
             ) from exc
+
+    def warmup(self):
+        """Run one dummy inference pass so CUDA/cuDNN kernels compile before frame 1."""
+        if self.device.type != 'cuda':
+            return
+        try:
+            self.estimate(np.zeros((256, 256, 3), dtype=np.uint8), [])
+        except Exception as exc:
+            logger.debug('MiDaS warmup skipped: %s', exc)
 
     def estimate(self, frame, bboxes):
         if frame is None or frame.ndim != 3:

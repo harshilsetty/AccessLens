@@ -1,10 +1,24 @@
 from dataclasses import dataclass
+import threading
 
 import numpy as np
+
+try:
+    from .utils import iou
+except ImportError:
+    try:
+        from src.utils import iou
+    except ImportError:
+        from utils import iou
 
 
 ZONES = ('LEFT', 'CENTRE', 'RIGHT')
 NO_CLEAR_PATH = 'NO_CLEAR_PATH'
+
+HIGH_PRIORITY_CLASSES = frozenset({
+    'person', 'bicycle', 'car', 'motorcycle', 'bus',
+    'truck', 'dog', 'fire hydrant', 'stop sign',
+})
 
 
 @dataclass(frozen=True)
@@ -16,6 +30,10 @@ class SpatialConfig:
     corridor_bottom: float = 0.97
     obstacle_margin_x: float = 0.015
     obstacle_margin_y: float = 0.02
+    enable_velocity_boost: bool = False
+    enable_semantic_weights: bool = False
+    approach_boost_max: float = 0.15
+    semantic_boost_max: float = 0.08
 
     def __post_init__(self):
         if not 0.0 <= self.low_risk_max < self.medium_risk_max <= 1.0:
@@ -24,6 +42,10 @@ class SpatialConfig:
             raise ValueError('min_corridor_free_ratio must be in [0, 1]')
         if not 0.0 <= self.corridor_top < self.corridor_bottom <= 1.0:
             raise ValueError('corridor bounds must satisfy 0 <= top < bottom <= 1')
+        if not 0.0 <= self.approach_boost_max <= 0.5:
+            raise ValueError('approach_boost_max must be in [0, 0.5]')
+        if not 0.0 <= self.semantic_boost_max <= 0.5:
+            raise ValueError('semantic_boost_max must be in [0, 0.5]')
 
 
 def _detection_parts(detection):
@@ -91,10 +113,28 @@ class SpatialIntelligence:
 
     def __init__(self, config=None):
         self.config = config or SpatialConfig()
+        self._lock = threading.RLock()
         self._cached_depth_key = None
         self._cached_depth_values = None
 
-    def analyze(self, frame_shape, detections, depth_map=None, class_names=None):
+    def update_config(self, config: SpatialConfig) -> None:
+        if not isinstance(config, SpatialConfig):
+            raise TypeError('config must be a SpatialConfig instance')
+        with self._lock:
+            self.config = config
+
+    def analyze(
+        self,
+        frame_shape,
+        detections,
+        depth_map=None,
+        class_names=None,
+        tracks=None,
+        depth_version=None,
+    ):
+        with self._lock:
+            cfg = self.config
+
         height, width = frame_shape[:2]
         if height <= 0 or width <= 0:
             raise ValueError('frame_shape must have positive height and width')
@@ -114,24 +154,29 @@ class SpatialIntelligence:
                 depth_map = depth_array
                 valid_depth = np.isfinite(depth_array) & (depth_array > 0)
                 if valid_depth.any():
-                    cache_key = (
-                        id(depth_map),
-                        depth_array.shape,
-                        float(depth_array.flat[0]),
-                        float(depth_array.flat[-1]),
-                    )
-                    if self._cached_depth_key == cache_key and self._cached_depth_values is not None:
-                        depth_values = self._cached_depth_values
+                    if depth_version is not None:
+                        cache_key = ('ver', depth_version, depth_array.shape)
                     else:
-                        depth_values = np.sort(depth_array[valid_depth])
-                        self._cached_depth_key = cache_key
-                        self._cached_depth_values = depth_values
+                        cache_key = (
+                            id(depth_map),
+                            depth_array.shape,
+                            float(depth_array.flat[0]),
+                            float(depth_array.flat[depth_array.size // 2]),
+                            float(depth_array.flat[-1]),
+                        )
+                    with self._lock:
+                        if self._cached_depth_key == cache_key and self._cached_depth_values is not None:
+                            depth_values = self._cached_depth_values
+                        else:
+                            depth_values = np.sort(depth_array[valid_depth])
+                            self._cached_depth_key = cache_key
+                            self._cached_depth_values = depth_values
                     depth_status = 'valid'
                 else:
                     depth_status = 'invalid'
 
-        corridor_top = int(height * self.config.corridor_top)
-        corridor_bottom = int(height * self.config.corridor_bottom)
+        corridor_top = int(height * cfg.corridor_top)
+        corridor_bottom = int(height * cfg.corridor_bottom)
         corridor_left = int(width * 0.15)
         corridor_right = int(width * 0.85)
         objects = []
@@ -139,6 +184,9 @@ class SpatialIntelligence:
             (corridor_bottom - corridor_top, corridor_right - corridor_left),
             dtype=np.float32,
         )
+
+        track_list = list(tracks) if tracks else []
+        used_track_indices = set()
 
         for index, detection in enumerate(detections):
             raw_box, confidence, class_id, class_name = _detection_parts(detection)
@@ -206,12 +254,6 @@ class SpatialIntelligence:
                 risk_terms.append((0.32, proximity))
             total_weight = sum(weight for weight, _ in risk_terms)
             risk_score = sum(weight * value for weight, value in risk_terms) / total_weight
-            if risk_score < self.config.low_risk_max:
-                risk_level = 'LOW'
-            elif risk_score < self.config.medium_risk_max:
-                risk_level = 'MEDIUM'
-            else:
-                risk_level = 'HIGH'
 
             label = class_name
             if label is None and class_names is not None:
@@ -221,6 +263,46 @@ class SpatialIntelligence:
                     label = class_names[class_id]
             if label is None:
                 label = str(class_id) if class_id >= 0 else 'object'
+
+            matched_track = None
+            if track_list:
+                best_idx = None
+                best_iou = 0.0
+                box_coords = [x1, y1, x2, y2]
+                for t_idx, trk in enumerate(track_list):
+                    if t_idx in used_track_indices:
+                        continue
+                    overlap = iou(trk['bbox'], box_coords)
+                    if overlap > best_iou:
+                        best_iou = overlap
+                        best_idx = t_idx
+                if best_idx is not None and best_iou >= 0.1:
+                    matched_track = track_list[best_idx]
+                    used_track_indices.add(best_idx)
+
+            velocity = list(matched_track.get('velocity', [0.0, 0.0])) if matched_track else [0.0, 0.0]
+            area_growth = float(matched_track.get('area_growth', 0.0)) if matched_track else 0.0
+            vy = float(velocity[1]) if len(velocity) >= 2 else 0.0
+            approaching = bool(
+                matched_track is not None
+                and (area_growth > 0.02 or (vy > 2.0 and vertical_position >= 0.45))
+            )
+
+            if cfg.enable_velocity_boost and approaching:
+                scale = min(1.0, max(area_growth / 0.08, max(0.0, vy) / 10.0, 0.5))
+                risk_score += cfg.approach_boost_max * scale
+
+            if cfg.enable_semantic_weights and str(label).lower() in HIGH_PRIORITY_CLASSES:
+                risk_score += cfg.semantic_boost_max
+
+            risk_score = float(np.clip(risk_score, 0.0, 1.0))
+
+            if risk_score < cfg.low_risk_max:
+                risk_level = 'LOW'
+            elif risk_score < cfg.medium_risk_max:
+                risk_level = 'MEDIUM'
+            else:
+                risk_level = 'HIGH'
 
             relative_proximity = None
             if proximity is not None:
@@ -247,13 +329,17 @@ class SpatialIntelligence:
                 'relative_proximity': relative_proximity,
                 'depth_valid_fraction': depth_coverage,
                 'corridor_overlap': corridor_overlap,
+                'approaching': approaching,
+                'velocity': [float(velocity[0]), float(vy)],
                 'risk_score': float(risk_score),
                 'risk_level': risk_level,
             }
+            if matched_track is not None and 'id' in matched_track:
+                obj['track_id'] = int(matched_track['id'])
             objects.append(obj)
 
-            margin_x = int(width * self.config.obstacle_margin_x)
-            margin_y = int(height * self.config.obstacle_margin_y)
+            margin_x = int(width * cfg.obstacle_margin_x)
+            margin_y = int(height * cfg.obstacle_margin_y)
             ox1 = max(corridor_left, int(np.floor(x1)) - margin_x)
             oy1 = max(corridor_top, int(np.floor(y1)) - margin_y)
             ox2 = min(corridor_right, int(np.ceil(x2)) + margin_x)
@@ -284,7 +370,7 @@ class SpatialIntelligence:
             ('CENTRE', 'LEFT', 'RIGHT'),
             key=lambda zone: corridor_scores[zone],
         )
-        if corridor_scores[preferred] < self.config.min_corridor_free_ratio:
+        if corridor_scores[preferred] < cfg.min_corridor_free_ratio:
             preferred = NO_CLEAR_PATH
             explanation = (
                 'All candidate corridors overlap too much detected obstacle area.'

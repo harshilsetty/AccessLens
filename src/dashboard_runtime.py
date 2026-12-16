@@ -1,5 +1,6 @@
 from collections import deque
 from datetime import datetime
+import inspect
 import logging
 from pathlib import Path
 import sys
@@ -8,14 +9,52 @@ import time
 
 import cv2
 
-from audio_guidance import AudioConfig, AudioGuidance
-from mjpeg_server import MJPEGStreamServer
-from spatial import SpatialIntelligence
-from utils import iou
-from viz import draw_overlay
+try:
+    from .audio_guidance import AudioConfig, AudioGuidance
+    from .config import VALID_OVERLAY_MODES
+    from .mjpeg_server import MJPEGStreamServer
+    from .mobile_server import MobileServer
+    from .model_cache import default_model_cache
+    from .recorder import SessionRecorder, save_snapshot_bytes, save_snapshot_file
+    from .spatial import SpatialConfig, SpatialIntelligence
+    from .telemetry import RuntimeTelemetry
+    from .utils import iou
+    from .viz import draw_overlay
+except ImportError:
+    from audio_guidance import AudioConfig, AudioGuidance
+    from config import VALID_OVERLAY_MODES
+    from mjpeg_server import MJPEGStreamServer
+    from mobile_server import MobileServer
+    from model_cache import default_model_cache
+    from recorder import SessionRecorder, save_snapshot_bytes, save_snapshot_file
+    from spatial import SpatialConfig, SpatialIntelligence
+    from telemetry import RuntimeTelemetry
+    try:
+        from src.utils import iou
+    except ImportError:
+        from utils import iou
+    from viz import draw_overlay
 
 
 logger = logging.getLogger(__name__)
+_UNSET = object()
+
+
+def _call_factory(factory, **kwargs):
+    """Call a constructor/factory passing only supported keyword parameters."""
+    try:
+        sig = inspect.signature(factory)
+        params = sig.parameters.values()
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
+            return factory(**kwargs)
+        accepted = {
+            p.name for p in params
+            if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        }
+        filtered = {k: v for k, v in kwargs.items() if k in accepted}
+        return factory(**filtered)
+    except (TypeError, ValueError):
+        return factory(**kwargs)
 
 
 class DashboardRuntime:
@@ -38,39 +77,92 @@ class DashboardRuntime:
         spatial_factory=SpatialIntelligence,
         speaker_factory=None,
         capture_factory=cv2.VideoCapture,
+        conf=0.20,
+        device='auto',
+        precision='fp16',
+        allowed_classes=None,
+        overlay_mode='spatial',
+        spatial_config=None,
+        use_model_cache=True,
+        mjpeg_host='127.0.0.1',
+        mjpeg_port=0,
+        api_token=None,
+        mobile_enabled=False,
+        mobile_host='0.0.0.0',
+        mobile_port=8765,
+        reconnect_attempts=5,
+        reconnect_delay_s=0.5,
+        recording_dir='outputs/sessions',
+        auto_record=False,
+        max_frame_width=640,
+        jpeg_quality=80,
     ):
         if skip_depth < 1 or process_every < 1:
             raise ValueError('skip_depth and process_every must be positive')
+        mode = str(overlay_mode or 'spatial').lower()
+        if mode not in VALID_OVERLAY_MODES:
+            raise ValueError(f'overlay_mode must be one of {VALID_OVERLAY_MODES}')
+        if not 0.0 <= float(conf) <= 1.0:
+            raise ValueError('conf must be in [0, 1]')
+
         self.source = source
         self.yolo_weights = yolo_weights
-        self.imgsz = imgsz
-        self.skip_depth = skip_depth
-        self.process_every = process_every
-        self.audio_enabled = audio_enabled
-        self.audio_volume = audio_volume
-        self.audio_rate = audio_rate
-        self.source_is_temporary = source_is_temporary
+        self.imgsz = int(imgsz)
+        self.skip_depth = int(skip_depth)
+        self.process_every = int(process_every)
+        self.audio_enabled = bool(audio_enabled)
+        self.audio_volume = int(audio_volume)
+        self.audio_rate = int(audio_rate)
+        self.source_is_temporary = bool(source_is_temporary)
         self._detector_factory = detector_factory
         self._tracker_factory = tracker_factory
         self._depth_factory = depth_factory
         self._spatial_factory = spatial_factory
         self._speaker_factory = speaker_factory
         self._capture_factory = capture_factory
+
+        self.conf = float(conf)
+        self.device = str(device or 'auto')
+        self.precision = str(precision or 'fp16').lower()
+        self.allowed_classes = allowed_classes
+        self.overlay_mode = mode
+        self.spatial_config = spatial_config or SpatialConfig()
+        self.use_model_cache = bool(use_model_cache)
+        self.mjpeg_host = str(mjpeg_host)
+        self.mjpeg_port = int(mjpeg_port)
+        self.api_token = api_token
+        self.mobile_enabled = bool(mobile_enabled)
+        self.mobile_host = str(mobile_host)
+        self.mobile_port = int(mobile_port)
+        self.reconnect_attempts = max(0, int(reconnect_attempts))
+        self.reconnect_delay_s = max(0.0, float(reconnect_delay_s))
+        self.recording_dir = str(recording_dir)
+        self.auto_record = bool(auto_record)
+        self.max_frame_width = max(64, int(max_frame_width))
+        self.jpeg_quality = max(1, min(100, int(jpeg_quality)))
+
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
         self._thread = None
         self._capture = None
+        self._detector = None
+        self._spatial_engine = None
         self._speaker = None
         self._audio_guidance = None
         self._mjpeg_server = None
+        self._mobile_server = None
+        self._recorder = SessionRecorder(base_dir=self.recording_dir)
+        self._telemetry = RuntimeTelemetry()
+        self._latest_jpeg = None
+
         self._state = 'idle'
         self._paused = False
         self._error = None
         self._frame = None
         self._scene = None
         self._audio_status = {
-            'enabled': audio_enabled,
+            'enabled': self.audio_enabled,
             'state': 'STARTING',
             'last_alert': None,
             'last_spoken': None,
@@ -96,10 +188,17 @@ class DashboardRuntime:
             self._paused = False
             self._error = None
             self._frame = None
+            self._latest_jpeg = None
             self._scene = None
+            self._detector = None
+            self._spatial_engine = None
             self._audio_guidance = None
             self._speaker = None
             self._capture = None
+            self._mjpeg_server = None
+            self._mobile_server = None
+            self._recorder = SessionRecorder(base_dir=self.recording_dir)
+            self._telemetry = RuntimeTelemetry()
             self._audio_status = {
                 'enabled': self.audio_enabled,
                 'state': 'STARTING',
@@ -124,67 +223,161 @@ class DashboardRuntime:
             self._thread.start()
             return True
 
+    def _is_webcam_source(self):
+        return isinstance(self.source, int) or str(self.source).isdigit()
+
+    def _is_live_stream_source(self):
+        if self._is_webcam_source():
+            return True
+        if isinstance(self.source, str):
+            low = self.source.strip().lower()
+            return low.startswith(('rtsp://', 'http://', 'https://'))
+        return False
+
     def _open_capture(self):
-        if isinstance(self.source, int) or str(self.source).isdigit():
+        if self._is_webcam_source():
             index = int(self.source)
             if self._capture_factory is cv2.VideoCapture and sys.platform == 'win32':
                 cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
                 if cap.isOpened():
+                    self._configure_webcam(cap)
                     return cap
                 cap.release()
-            return self._capture_factory(index)
+            cap = self._capture_factory(index)
+            self._configure_webcam(cap)
+            return cap
         return self._capture_factory(str(self.source))
+
+    @staticmethod
+    def _configure_webcam(capture):
+        if capture is not None and hasattr(capture, 'set'):
+            capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            capture.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
+            capture.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+            capture.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+            capture.set(cv2.CAP_PROP_FPS, 30)
+
+    def _health_payload(self):
+        snap = self.snapshot(include_frame=False)
+        state = snap['state']
+        return {
+            'status': 'error' if state == 'error' else 'ok',
+            'state': state,
+            'paused': snap['paused'],
+            'fps': snap['fps'],
+            'frame_count': snap['frame_count'],
+            'device_status': snap['device_status'],
+            'recording': snap['recording'],
+            'error': snap['error'],
+        }
+
+    def _metrics_payload(self, fmt='prometheus'):
+        if fmt == 'json':
+            return self._telemetry.to_dict(include_system=True)
+        return self._telemetry.to_prometheus()
+
+    def _handle_mobile_control(self, data):
+        action = str(data.get('action', '')).lower()
+        if action in ('pause', 'resume', 'mute', 'unmute'):
+            self.handle_api_control({'action': action})
 
     def _run(self):
         speaker = None
         capture = None
         audio_guidance = None
         mjpeg_server = None
+        mobile_server = None
         grabber_stop = threading.Event()
         grabber_thread = None
-        depth_executor_busy = False
-        depth_lock = threading.Lock()
-        latest_async_depth = [None]
-        try:
-            if self._detector_factory is None:
-                from detection import YoloDetector
 
-                detector_factory = YoloDetector
+        depth_lock = threading.Lock()
+        depth_cond = threading.Condition(depth_lock)
+        depth_state = {
+            'pending_frame': None,
+            'latest_depth': None,
+            'version': 0,
+            'busy': False,
+            'stop': False,
+        }
+        depth_thread = None
+
+        try:
+            with self._lock:
+                self._state = 'loading'
+                conf = self.conf
+                allowed_classes = self.allowed_classes
+                spatial_config = self.spatial_config
+                auto_record = self.auto_record
+
+            if self._detector_factory is None:
+                if self.use_model_cache:
+                    detector = default_model_cache.get_detector(
+                        weights=self.yolo_weights,
+                        imgsz=self.imgsz,
+                        conf=conf,
+                        device=self.device,
+                        precision=self.precision,
+                        allowed_classes=allowed_classes,
+                        warmup=True,
+                    )
+                else:
+                    from detection import YoloDetector
+
+                    detector = YoloDetector(
+                        weights=self.yolo_weights,
+                        imgsz=self.imgsz,
+                        conf=conf,
+                        device=self.device,
+                        precision=self.precision,
+                        allowed_classes=allowed_classes,
+                        warmup=True,
+                    )
             else:
-                detector_factory = self._detector_factory
+                detector = _call_factory(
+                    self._detector_factory,
+                    weights=self.yolo_weights,
+                    imgsz=self.imgsz,
+                    conf=conf,
+                    device=self.device,
+                    precision=self.precision,
+                    allowed_classes=allowed_classes,
+                )
+
             if self._tracker_factory is None:
                 from tracker import TrackerManager
 
                 tracker_factory = TrackerManager
             else:
                 tracker_factory = self._tracker_factory
-            if self._depth_factory is None:
-                from depth import DepthEstimator
+            tracker = _call_factory(tracker_factory, iou_threshold=0.25, max_age=20)
 
-                depth_factory = DepthEstimator
+            if self._depth_factory is None:
+                if self.use_model_cache:
+                    depth_estimator = default_model_cache.get_depth_estimator(
+                        device=None if self.device == 'auto' else self.device
+                    )
+                else:
+                    from depth import DepthEstimator
+
+                    depth_estimator = DepthEstimator(
+                        device=None if self.device == 'auto' else self.device
+                    )
             else:
-                depth_factory = self._depth_factory
+                depth_estimator = _call_factory(self._depth_factory)
+
+            spatial_engine = _call_factory(self._spatial_factory, config=spatial_config)
             if self._speaker_factory is None:
                 from tts import TTSWorker
 
-                speaker_factory = TTSWorker
+                speaker = TTSWorker()
             else:
-                speaker_factory = self._speaker_factory
+                speaker = self._speaker_factory()
+
             with self._lock:
-                self._state = 'loading'
-            detector = detector_factory(
-                weights=self.yolo_weights,
-                imgsz=self.imgsz,
-                conf=0.20,
-            )
-            tracker = tracker_factory(
-                iou_threshold=0.25,
-                max_age=20,
-            )
-            depth_estimator = depth_factory()
-            spatial_engine = self._spatial_factory()
-            speaker = speaker_factory()
-            self._speaker = speaker
+                self._detector = detector
+                self._spatial_engine = spatial_engine
+                self._speaker = speaker
+
             audio_guidance = AudioGuidance(
                 speaker,
                 AudioConfig(
@@ -197,33 +390,53 @@ class DashboardRuntime:
             audio_status = audio_guidance.status()
             with self._lock:
                 self._audio_status = audio_status
+
             capture = self._open_capture()
             with self._lock:
                 self._capture = capture
             if not capture.isOpened():
                 raise RuntimeError(f'Cannot open selected source: {self.source}')
-            if (isinstance(self.source, int) or str(self.source).isdigit()) and hasattr(capture, 'set'):
-                capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-                capture.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
-                capture.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-                capture.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-                capture.set(cv2.CAP_PROP_FPS, 30)
+
+            if auto_record:
+                self._recorder.start()
+
+            if self.mobile_enabled:
+                try:
+                    mobile_server = MobileServer(
+                        host=self.mobile_host,
+                        port=self.mobile_port,
+                        control_callback=self._handle_mobile_control,
+                    )
+                    mobile_ws_port = mobile_server.start(wait_timeout=2.0)
+                except Exception:
+                    logger.exception('Unable to start MobileServer; continuing without mobile companion')
+                    mobile_server = None
+                    mobile_ws_port = None
+            else:
+                mobile_ws_port = None
+
+            with self._lock:
+                self._mobile_server = mobile_server
 
             frame_index = 0
             last_depth = None
+            depth_version = 0
             last_scene = None
             last_objects = []
             smoothed_fps = 0.0
-            cuda_available = self._cuda_available()
-            is_webcam = isinstance(self.source, int) or str(self.source).isdigit()
+            cuda_available = self._cuda_available(detector, depth_estimator)
+            is_webcam = self._is_webcam_source()
+            is_live_stream = self._is_live_stream_source()
             use_grabber = is_webcam and self._capture_factory is cv2.VideoCapture
             latest_grab = {'ok': False, 'frame': None, 'seq': 0}
             grab_cond = threading.Condition()
 
-            if use_grabber:
+            def _start_grabber(cap_obj):
+                grabber_stop.clear()
+
                 def _grab_loop():
                     while not grabber_stop.is_set() and not self._stop_event.is_set():
-                        ok_g, frm_g = capture.read()
+                        ok_g, frm_g = cap_obj.read()
                         with grab_cond:
                             latest_grab['ok'] = ok_g
                             latest_grab['frame'] = frm_g
@@ -232,26 +445,62 @@ class DashboardRuntime:
                         if not ok_g:
                             break
 
-                grabber_thread = threading.Thread(
+                th = threading.Thread(
                     target=_grab_loop,
                     name='AccessLens-Webcam-Grabber',
                     daemon=True,
                 )
-                grabber_thread.start()
+                th.start()
+                return th
 
-            def _run_async_depth(frame_copy):
-                nonlocal depth_executor_busy
-                try:
-                    result = depth_estimator.estimate(frame_copy, [])
-                    with depth_lock:
-                        latest_async_depth[0] = result
-                except Exception:
-                    logger.exception('Async depth estimation failed')
-                finally:
-                    with depth_lock:
-                        depth_executor_busy = False
+            if use_grabber:
+                grabber_thread = _start_grabber(capture)
 
-            mjpeg_server = MJPEGStreamServer()
+            def _depth_worker_loop():
+                while True:
+                    with depth_cond:
+                        while not depth_state['stop'] and depth_state['pending_frame'] is None:
+                            depth_cond.wait(timeout=0.5)
+                        if depth_state['stop']:
+                            return
+                        work_frame = depth_state['pending_frame']
+                        depth_state['pending_frame'] = None
+                        depth_state['busy'] = True
+                    t_depth = time.perf_counter()
+                    try:
+                        result = depth_estimator.estimate(work_frame, [])
+                        elapsed_ms = (time.perf_counter() - t_depth) * 1000.0
+                        self._telemetry.record_stage('depth', elapsed_ms)
+                        with depth_cond:
+                            depth_state['latest_depth'] = result
+                            depth_state['version'] += 1
+                    except Exception:
+                        logger.exception('Async depth estimation failed')
+                    finally:
+                        with depth_cond:
+                            depth_state['busy'] = False
+                            depth_cond.notify_all()
+
+            depth_thread = threading.Thread(
+                target=_depth_worker_loop,
+                name='AccessLens-Async-Depth',
+                daemon=True,
+            )
+            depth_thread.start()
+
+            mobile_html_path = Path(__file__).resolve().parents[1] / 'mobile.html'
+            mjpeg_host = '0.0.0.0' if self.mobile_enabled else self.mjpeg_host
+            mjpeg_server = MJPEGStreamServer(
+                host=mjpeg_host,
+                port=self.mjpeg_port,
+                state_provider=lambda: self.snapshot(include_frame=False),
+                health_provider=self._health_payload,
+                metrics_provider=self._metrics_payload,
+                control_handler=self.handle_api_control,
+                mobile_html_path=mobile_html_path,
+                mobile_ws_port=mobile_ws_port,
+                api_token=self.api_token,
+            )
             with self._lock:
                 self._mjpeg_server = mjpeg_server
                 self._device_status = {
@@ -261,13 +510,30 @@ class DashboardRuntime:
                 }
                 self._state = 'running'
 
+            try:
+                analyze_sig = inspect.signature(spatial_engine.analyze)
+                spatial_supports_tracks = (
+                    'tracks' in analyze_sig.parameters
+                    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in analyze_sig.parameters.values())
+                )
+                spatial_supports_depth_ver = (
+                    'depth_version' in analyze_sig.parameters
+                    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in analyze_sig.parameters.values())
+                )
+            except (TypeError, ValueError):
+                spatial_supports_tracks = False
+                spatial_supports_depth_ver = False
+
             last_grab_seq = 0
+            consecutive_drops = 0
             while not self._stop_event.is_set():
                 while self._pause_event.is_set() and not self._stop_event.is_set():
-                    time.sleep(0.05)
+                    self._stop_event.wait(timeout=0.05)
                 if self._stop_event.is_set():
                     break
+
                 loop_started = time.perf_counter()
+                t_cap = loop_started
                 if use_grabber:
                     with grab_cond:
                         while (
@@ -281,70 +547,173 @@ class DashboardRuntime:
                         last_grab_seq = latest_grab['seq']
                 else:
                     ok, frame = capture.read()
+                self._telemetry.record_stage('capture', (time.perf_counter() - t_cap) * 1000.0)
+
                 if not ok or frame is None:
                     if self._stop_event.is_set():
                         break
-                    if is_webcam:
-                        raise RuntimeError('Camera stopped returning frames')
-                    break
-                if frame.shape[1] > 640:
-                    scale = 640.0 / frame.shape[1]
+                    if not is_live_stream:
+                        break
+
+                    consecutive_drops += 1
+                    self._telemetry.record_drop()
+                    if consecutive_drops > self.reconnect_attempts:
+                        raise RuntimeError('Camera/stream stopped returning frames')
+
+                    logger.warning(
+                        'Live source dropped; reconnect attempt %s/%s for %s',
+                        consecutive_drops,
+                        self.reconnect_attempts,
+                        self.source,
+                    )
+                    if self._stop_event.wait(timeout=self.reconnect_delay_s):
+                        break
+                    grabber_stop.set()
+                    if grabber_thread is not None and grabber_thread.is_alive():
+                        grabber_thread.join(timeout=1.0)
+                    try:
+                        capture.release()
+                    except Exception:
+                        pass
+                    capture = self._open_capture()
+                    with self._lock:
+                        self._capture = capture
+                    if capture.isOpened():
+                        self._telemetry.record_reconnect()
+                        if use_grabber:
+                            grabber_thread = _start_grabber(capture)
+                    continue
+
+                consecutive_drops = 0
+
+                if frame.shape[1] > self.max_frame_width:
+                    scale = float(self.max_frame_width) / frame.shape[1]
                     frame = cv2.resize(
                         frame,
-                        (640, max(1, int(round(frame.shape[0] * scale)))),
+                        (self.max_frame_width, max(1, int(round(frame.shape[0] * scale)))),
                         interpolation=cv2.INTER_AREA,
                     )
+
                 frame_index += 1
                 scene_updated = (
                     frame_index % self.process_every == 0 or last_scene is None
                 )
                 alert = None
                 if scene_updated:
+                    t_det = time.perf_counter()
                     detections = detector.detect(frame)
+                    self._telemetry.record_stage('detection', (time.perf_counter() - t_det) * 1000.0)
+
                     if last_depth is None:
+                        t_d0 = time.perf_counter()
                         last_depth = depth_estimator.estimate(frame, [])
+                        self._telemetry.record_stage('depth', (time.perf_counter() - t_d0) * 1000.0)
+                        depth_version = 1
                     else:
                         with depth_lock:
-                            if latest_async_depth[0] is not None:
-                                last_depth = latest_async_depth[0]
-                                latest_async_depth[0] = None
-                            if frame_index % self.skip_depth == 0 and not depth_executor_busy:
-                                depth_executor_busy = True
-                                threading.Thread(
-                                    target=_run_async_depth,
-                                    args=(frame.copy(),),
-                                    name='AccessLens-Async-Depth',
-                                    daemon=True,
-                                ).start()
+                            if depth_state['version'] > depth_version and depth_state['latest_depth'] is not None:
+                                last_depth = depth_state['latest_depth']
+                                depth_version = depth_state['version']
+                            if frame_index % self.skip_depth == 0 and not depth_state['busy']:
+                                depth_state['pending_frame'] = frame.copy()
+                                depth_cond.notify()
+
+                    t_trk = time.perf_counter()
                     tracks = tracker.update(detections, frame_index)
+                    self._telemetry.record_stage('tracking', (time.perf_counter() - t_trk) * 1000.0)
+
+                    t_sp = time.perf_counter()
+                    spatial_kwargs = {'class_names': detector.model.names}
+                    if spatial_supports_tracks:
+                        spatial_kwargs['tracks'] = tracks
+                    if spatial_supports_depth_ver:
+                        spatial_kwargs['depth_version'] = depth_version
                     last_scene = spatial_engine.analyze(
                         frame.shape,
                         detections,
                         last_depth,
-                        class_names=detector.model.names,
+                        **spatial_kwargs,
                     )
                     last_objects = self._match_tracks(last_scene, tracks)
+                    self._telemetry.record_stage('spatial', (time.perf_counter() - t_sp) * 1000.0)
+
                     alert = audio_guidance.submit(last_scene)
+                    if mobile_server is not None and mobile_server.is_connected():
+                        if alert is not None:
+                            mobile_server.send_audio_command(
+                                alert['message'],
+                                urgency=alert['urgency'],
+                                side=last_scene.get('preferred_direction'),
+                                priority=alert['category'],
+                            )
+                        if frame_index % 3 == 0:
+                            objs = last_scene.get('objects') or []
+                            high_c = sum(o.get('risk_level') == 'HIGH' for o in objs)
+                            med_c = sum(o.get('risk_level') == 'MEDIUM' for o in objs)
+                            pref = last_scene.get('preferred_direction', 'UNKNOWN')
+                            scene_risk = (
+                                'NO CLEAR PATH' if pref == 'NO_CLEAR_PATH' else
+                                'HIGH' if high_c else
+                                'MEDIUM' if med_c else
+                                'LOW' if objs else 'CLEAR'
+                            )
+                            mobile_server.broadcast_scene({
+                                'preferred_direction': pref,
+                                'scene_risk': scene_risk,
+                                'object_count': len(objs),
+                                'fps': round(smoothed_fps, 1),
+                                'corridor_scores': last_scene.get('corridor_scores', {}),
+                            })
+
                     self._record_event(last_scene, alert, audio_guidance.status())
 
                 audio_status = audio_guidance.status()
+                with self._lock:
+                    overlay_mode = self.overlay_mode
+
+                t_ov = time.perf_counter()
                 annotated = draw_overlay(
                     frame,
                     last_objects,
                     spatial=last_scene,
                     audio_status=audio_status,
+                    overlay_mode=overlay_mode,
+                    depth_map=last_depth,
+                    fps=smoothed_fps if smoothed_fps > 0 else None,
                 )
+                self._telemetry.record_stage('overlay', (time.perf_counter() - t_ov) * 1000.0)
+
+                self._recorder.write_frame(annotated)
+
+                t_enc = time.perf_counter()
+                jpeg_bytes = None
                 if mjpeg_server is not None:
                     ok_enc, enc_buf = cv2.imencode(
-                        '.jpg', annotated, [cv2.IMWRITE_JPEG_QUALITY, 80]
+                        '.jpg', annotated, [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_quality]
                     )
                     if ok_enc:
-                        mjpeg_server.publish(enc_buf.tobytes())
+                        jpeg_bytes = enc_buf.tobytes()
+                        mjpeg_server.publish(jpeg_bytes)
+                self._telemetry.record_stage('encode', (time.perf_counter() - t_enc) * 1000.0)
+
                 loop_elapsed = max(1e-6, time.perf_counter() - loop_started)
                 inst_fps = 1.0 / loop_elapsed
                 smoothed_fps = inst_fps if smoothed_fps == 0.0 else (0.8 * smoothed_fps + 0.2 * inst_fps)
+                obj_list = (last_scene or {}).get('objects') or []
+                has_high_risk = any(o.get('risk_level') == 'HIGH' for o in obj_list) or (
+                    (last_scene or {}).get('preferred_direction') == 'NO_CLEAR_PATH'
+                )
+                self._telemetry.record_frame(
+                    loop_elapsed * 1000.0,
+                    smoothed_fps,
+                    object_count=len(obj_list),
+                    high_risk=has_high_risk,
+                )
+
                 with self._lock:
                     self._frame = annotated
+                    if jpeg_bytes is not None:
+                        self._latest_jpeg = jpeg_bytes
                     self._scene = last_scene
                     self._audio_status = audio_status
                     self._frame_count = frame_index
@@ -361,6 +730,23 @@ class DashboardRuntime:
                 self._state = 'error'
         finally:
             grabber_stop.set()
+            with depth_cond:
+                depth_state['stop'] = True
+                depth_cond.notify_all()
+            if depth_thread is not None and depth_thread.is_alive():
+                depth_thread.join(timeout=2.0)
+
+            try:
+                self._recorder.stop()
+            except Exception:
+                logger.exception('Unable to stop session recorder cleanly')
+
+            if mobile_server is not None:
+                try:
+                    mobile_server.stop(timeout=2.0)
+                except Exception:
+                    logger.exception('Unable to stop mobile WebSocket server cleanly')
+
             if mjpeg_server is not None:
                 try:
                     mjpeg_server.stop()
@@ -384,7 +770,10 @@ class DashboardRuntime:
                     logger.exception('Unable to read final audio worker status')
             with self._lock:
                 self._capture = None
+                self._detector = None
+                self._spatial_engine = None
                 self._mjpeg_server = None
+                self._mobile_server = None
                 self._paused = False
                 if self._state != 'error':
                     self._state = 'stopped'
@@ -429,14 +818,19 @@ class DashboardRuntime:
         return objects
 
     @staticmethod
-    def _cuda_available():
-        try:
-            import torch
-
-            return bool(torch.cuda.is_available())
-        except Exception:
-            logger.exception('Unable to determine CUDA availability')
-            return False
+    def _cuda_available(detector=None, depth_estimator=None):
+        torch_mod = sys.modules.get('torch')
+        if torch_mod is not None:
+            try:
+                return bool(torch_mod.cuda.is_available())
+            except Exception:
+                logger.exception('Unable to query torch.cuda.is_available')
+                return False
+        for component in (detector, depth_estimator):
+            dev = str(getattr(component, 'device', '')).lower()
+            if dev.startswith('cuda'):
+                return True
+        return False
 
     def _record_event(self, scene, alert, audio_status):
         objects = scene.get('objects', [])
@@ -492,6 +886,7 @@ class DashboardRuntime:
         }
         with self._lock:
             self._events.appendleft(event)
+        self._recorder.write_event(event)
 
     def set_audio_controls(self, enabled=None, volume=None, rate=None):
         with self._lock:
@@ -535,8 +930,130 @@ class DashboardRuntime:
                     self._state = 'running'
             return self._state
 
+    def set_overlay_mode(self, mode):
+        normalized = str(mode or 'spatial').lower()
+        if normalized not in VALID_OVERLAY_MODES:
+            raise ValueError(f'overlay_mode must be one of {VALID_OVERLAY_MODES}')
+        with self._lock:
+            self.overlay_mode = normalized
+            return self.overlay_mode
+
+    def set_detection_controls(self, conf=None, allowed_classes=_UNSET):
+        with self._lock:
+            detector = self._detector
+            if conf is not None:
+                c = float(conf)
+                if not 0.0 <= c <= 1.0:
+                    raise ValueError('conf must be in [0, 1]')
+                self.conf = c
+                if detector is not None and hasattr(detector, 'set_conf'):
+                    detector.set_conf(c)
+                elif detector is not None:
+                    detector.conf = c
+            if allowed_classes is not _UNSET:
+                self.allowed_classes = allowed_classes
+                if detector is not None and hasattr(detector, 'set_allowed_classes'):
+                    detector.set_allowed_classes(allowed_classes)
+            return {'conf': self.conf, 'allowed_classes': self.allowed_classes}
+
+    def set_spatial_config(self, config: SpatialConfig):
+        if not isinstance(config, SpatialConfig):
+            raise TypeError('config must be a SpatialConfig instance')
+        with self._lock:
+            self.spatial_config = config
+            if self._spatial_engine is not None and hasattr(self._spatial_engine, 'update_config'):
+                self._spatial_engine.update_config(config)
+            return self.spatial_config
+
+    def set_recording(self, enabled: bool) -> dict:
+        enabled = bool(enabled)
+        with self._lock:
+            self.auto_record = enabled
+            if enabled:
+                if not self._recorder.status()['active']:
+                    self._recorder.start()
+            else:
+                if self._recorder.status()['active']:
+                    self._recorder.stop()
+            return self._recorder.status()
+
+    def capture_snapshot(self, save_to_disk=False, output_dir='outputs/snapshots'):
+        with self._lock:
+            frame = self._frame.copy() if self._frame is not None else None
+            jpeg = self._latest_jpeg
+        if frame is not None:
+            saved_path = save_snapshot_file(frame, output_dir=output_dir) if save_to_disk else None
+            if jpeg is None:
+                jpeg = save_snapshot_bytes(frame, quality=90)
+            return jpeg, saved_path
+        if jpeg is not None and save_to_disk:
+            target = Path(output_dir)
+            target.mkdir(parents=True, exist_ok=True)
+            out_path = target / f'snapshot_{datetime.now().strftime("%Y%m%d_%H%M%S")}.jpg'
+            out_path.write_bytes(jpeg)
+            return jpeg, out_path
+        return jpeg, None
+
+    def trigger_test_alert(self):
+        with self._lock:
+            guidance = self._audio_guidance
+            speaker = self._speaker
+            mobile_server = self._mobile_server
+            volume = self.audio_volume
+            rate = self.audio_rate
+            enabled = self.audio_enabled
+        msg = 'AccessLens audio check confirmed.'
+        ok = False
+        if enabled and speaker is not None:
+            try:
+                ok = bool(speaker.speak(msg, urgency=0.5, priority=50, volume=volume, rate=rate))
+            except Exception:
+                ok = False
+        if mobile_server is not None and mobile_server.is_connected():
+            mobile_server.send_audio_command(msg, urgency=0.5, priority='MEDIUM')
+        if guidance is not None:
+            with self._lock:
+                self._audio_status = guidance.status()
+        return ok
+
+    def handle_api_control(self, payload: dict) -> dict:
+        if not isinstance(payload, dict) or 'action' not in payload:
+            raise ValueError('Control payload must specify an action')
+        action = str(payload['action']).strip().lower()
+        if action == 'pause':
+            return {'ok': True, 'state': self.set_paused(True)}
+        if action == 'resume':
+            return {'ok': True, 'state': self.set_paused(False)}
+        if action == 'mute':
+            return {'ok': True, 'audio_status': self.set_audio_controls(enabled=False)}
+        if action == 'unmute':
+            return {'ok': True, 'audio_status': self.set_audio_controls(enabled=True)}
+        if action == 'set_overlay':
+            if 'mode' not in payload:
+                raise ValueError('set_overlay requires mode')
+            return {'ok': True, 'overlay_mode': self.set_overlay_mode(payload['mode'])}
+        if action == 'set_conf':
+            if 'conf' not in payload:
+                raise ValueError('set_conf requires conf')
+            return {'ok': True, **self.set_detection_controls(conf=float(payload['conf']))}
+        if action == 'record_start':
+            return {'ok': True, 'recording': self.set_recording(True)}
+        if action == 'record_stop':
+            return {'ok': True, 'recording': self.set_recording(False)}
+        raise ValueError(f'Unsupported control action: {action}')
+
     def snapshot(self, include_frame=True):
         with self._lock:
+            mjpeg_port = self._mjpeg_server.port if self._mjpeg_server is not None else None
+            mobile_status = (
+                self._mobile_server.status() if self._mobile_server is not None else {
+                    'running': False,
+                    'host': self.mobile_host,
+                    'port': self.mobile_port,
+                    'connected_clients': 0,
+                    'gyro': {'roll': 0.0, 'pitch': 0.0, 'yaw': 0.0},
+                }
+            )
             return {
                 'state': self._state,
                 'paused': self._paused,
@@ -547,12 +1064,19 @@ class DashboardRuntime:
                 'events': list(self._events),
                 'frame_count': self._frame_count,
                 'fps': round(self._fps, 1),
-                'mjpeg_port': self._mjpeg_server.port if self._mjpeg_server is not None else None,
+                'mjpeg_port': mjpeg_port,
                 'device_status': dict(self._device_status),
+                'telemetry': self._telemetry.to_dict(include_system=True),
+                'overlay_mode': self.overlay_mode,
+                'recording': self._recorder.status(),
+                'mobile_status': mobile_status,
+                'api_url': f'http://127.0.0.1:{mjpeg_port}' if mjpeg_port else None,
+                'conf': self.conf,
             }
 
     def stop(self, timeout=5.0):
         self._stop_event.set()
+        self._pause_event.clear()
         with self._lock:
             capture = self._capture
             thread = self._thread

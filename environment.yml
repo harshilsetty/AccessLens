@@ -1,13 +1,9 @@
-name: AssistedVision
+name: accesslens
 channels:
-  - defaults
   - conda-forge
+  - defaults
 dependencies:
-  - python=3.10
+  - python=3.11
   - pip
   - pip:
-      - numpy>=1.23
-      - opencv-python>=4.8
-      - torch>=2.0
-      - torchvision>=0.15
-      - ultralytics>=8.0
+      - -r requirements.txt

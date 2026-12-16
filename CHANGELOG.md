@@ -1,0 +1,36 @@
+# Changelog
+
+All notable changes to **AccessLens** are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+---
+
+## [2.0.0] — 2026-12-16
+
+### Added
+- **Centralized Configuration (`config/default.yaml`, `src/config.py`)**: Typed frozen `AppConfig` loader supporting YAML overrides, `ACCESSLENS_*` environment variables, `RISK_PRESETS`, and `CLASS_PRESETS`.
+- **Structured Logging (`src/logging_config.py`)**: Rotating file + console logging with optional single-line JSON formatting.
+- **Runtime Telemetry & Prometheus (`src/telemetry.py`)**: Rolling stage latency stats (mean & p95 ms), FPS history, frame drop/reconnect counters, CPU/RAM/CUDA/NVML GPU metrics, and Prometheus exposition output.
+- **Persistent Model Cache & Warmup (`src/model_cache.py`, `src/detection.py`, `src/depth.py`)**: Thread-safe `ModelCache` eliminating model reload stalls across sessions (`14.07s` vs `27.67s` 120-frame run) plus CUDA warmup passes and live confidence/class filtering.
+- **Velocity & Semantic Spatial Risk (`src/tracker.py`, `src/spatial.py`)**: Isolated per-instance track IDs, bounding-box area-growth estimator, optional `enable_velocity_boost` approach flags, semantic priority weights, and `depth_version` caching.
+- **Multi-Mode Visualizer (`src/viz.py`, `src/depth.py`)**: Live switchable `spatial`, `depth` (Inferno colormap), `split`, and `minimal` overlays.
+- **HTTP REST, Health, Metrics & Snapshot Server (`src/mjpeg_server.py`)**: Fast DNS-free socket bind, `/snapshot.jpg`, `/health`, `/metrics` (`prometheus` / `?format=json`), `/api/state`, `POST /api/control` with optional Bearer token auth, and `/mobile` auto-injection.
+- **Session Recording (`src/recorder.py`)**: Live `annotated.mp4` + `events.jsonl` + `summary.json` recording and instant JPEG snapshots.
+- **Upgraded Minimal Studio Dashboard (`dashboard.py`)**: IP/RTSP stream source, live detection/overlay controls, High-Contrast accessibility mode, QR-paired Mobile Companion panel, JSON/CSV event exports, and real-time Telemetry tab.
+- **Packaging, Docker & CI**: `pyproject.toml`, `.env.example`, `Dockerfile`, `docker-compose.yml` (CPU & NVIDIA GPU), `.dockerignore`, GitHub Actions CI, issue/PR templates, and engineering docs (`docs/ARCHITECTURE.md`, `docs/API.md`, `docs/DEPLOYMENT.md`).
+
+### Fixed
+- Eliminated cold `import torch` stall in `DashboardRuntime._cuda_available` and ~1s Windows `socket.getfqdn()` delay in `_MJPEGServer.server_bind`.
+- Fixed `websockets 17.4` handler compatibility and multi-client fan-out queues in `src/mobile_server.py`.
+- Replaced per-frame depth thread spawning with a single persistent `AccessLens-Async-Depth` worker thread and fixed `atexit` runtime retention leaks in `dashboard.py`.
+- Added bounded consecutive-drop tracking (`consecutive_drops <= reconnect_attempts`) so offline RTSP/HTTP streams terminate cleanly without infinite reconnect loops.
+- Fixed `.cache/MiDaS/utils.py` shadowing `src/utils.py` during Streamlit reruns by appending `midas_source` to `sys.path` and adding `src.utils` fallback imports.
+- Fixed Streamlit `header[data-testid="stHeader"]` clipping the `.al-topbar` status header.
+
+---
+
+## [1.0.0] — 2026-12-15
+
+### Added
+- Initial **AccessLens** release featuring GPU FP16 YOLOv8n detection, asynchronous MiDaS Small monocular depth estimation, 6-state Kalman-IoU tracking, three-zone spatial risk scoring, priority TTS guidance, `TCP_NODELAY` MJPEG streaming, and minimal dark-studio Streamlit UI with Pause/Resume support (`55` passing tests).

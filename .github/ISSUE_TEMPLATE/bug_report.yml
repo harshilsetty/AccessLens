@@ -1,0 +1,41 @@
+name: Bug Report
+description: Report a bug, crash, or regression in AccessLens
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Thank you for reporting an issue with AccessLens. Please share reproducible details below.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Concise description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `streamlit run dashboard.py`
+        2. Select Webcam / Video / RTSP source...
+        3. Observe error...
+    validations:
+      required: true
+  - type: dropdown
+    id: device
+    attributes:
+      label: Compute device
+      options:
+        - NVIDIA CUDA (FP16)
+        - NVIDIA CUDA (FP32)
+        - CPU
+        - Docker (CPU / GPU)
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or traceback (`logs/accesslens.log` or `/health`)
+      render: shell

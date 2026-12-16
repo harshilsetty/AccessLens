@@ -1,0 +1,14 @@
+.venv/
+venv/
+.git/
+.cache/
+__pycache__/
+.pytest_cache/
+*.pyc
+*.pyo
+logs/
+outputs/
+runs/
+Submission Docs/
+*.docx
+*.pdf

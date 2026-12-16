@@ -1,127 +1,125 @@
 """
+AccessLens CLI Entrypoint
 Usage:
-    python main.py --video ../data/demo.mp4 --yolo yolov8n.pt --output output/out.mp4
-    python main.py --camera 0 --yolo yolov8n.pt --output output/out.mp4
-    python main.py --camera http://192.168.1.100:8080/video --yolo yolov8n.pt --mobile
-demo video at ../data/demo.mp4 (or pass --video).
-Use --camera for webcam (0) or IP camera URL.
-Use --mobile flag to enable mobile companion app for audio/gyro.
+    python src/main.py --video data/demo.mp4 --yolo yolov8n.pt --output outputs/out.mp4
+    python src/main.py --camera 0 --yolo yolov8n.pt --output outputs/out.mp4
+    python src/main.py --camera rtsp://user:pass@ip:554/stream --mobile
 """
-import os, sys, argparse, time, json
-sys.path.append(os.path.dirname(__file__))
-from detection import YoloDetector
-from tracker import TrackerManager
-from depth import DepthEstimator
-from spatial import SpatialIntelligence
-from audio_guidance import AudioConfig, AudioGuidance, MobileSpeechSink
-from utils import iou
-from viz import draw_overlay
-from tts import TTSWorker
-from mobile_server import MobileServer
-import cv2
+import argparse
+import dataclasses
+import inspect
+import json
+import logging
 import math
+import os
+from pathlib import Path
+import socket
+import sys
+import time
+
+import cv2
+
+_SRC_DIR = str(Path(__file__).resolve().parent)
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
+try:
+    from .audio_guidance import AudioConfig, AudioGuidance, MobileSpeechSink
+    from .config import load_config
+    from .depth import DepthEstimator
+    from .detection import YoloDetector
+    from .logging_config import configure_logging
+    from .mobile_server import MobileServer
+    from .spatial import SpatialConfig, SpatialIntelligence
+    from .tracker import TrackerManager
+    from .tts import TTSWorker
+    from .utils import iou
+    from .viz import draw_overlay
+except ImportError:
+    from audio_guidance import AudioConfig, AudioGuidance, MobileSpeechSink
+    from config import load_config
+    from depth import DepthEstimator
+    from detection import YoloDetector
+    from logging_config import configure_logging
+    from mobile_server import MobileServer
+    from spatial import SpatialConfig, SpatialIntelligence
+    from tracker import TrackerManager
+    from tts import TTSWorker
+    try:
+        from src.utils import iou
+    except ImportError:
+        from utils import iou
+    from viz import draw_overlay
+
+
+logger = logging.getLogger(__name__)
+
+
+def _call_factory(factory, **kwargs):
+    try:
+        sig = inspect.signature(factory)
+        params = sig.parameters.values()
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
+            return factory(**kwargs)
+        accepted = {
+            p.name for p in params
+            if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        }
+        return factory(**{k: v for k, v in kwargs.items() if k in accepted})
+    except (TypeError, ValueError):
+        return factory(**kwargs)
+
 
 def calculate_gap_width(obj1, obj2, frame_width, camera_fov=60):
-    """
-    Estimate gap geometry from calibrated metric depth and camera field of view.
-    
-    Args:
-        obj1, obj2: Objects with 'bbox' and calibrated 'depth_m' values
-        frame_width: Width of the frame in pixels
-        camera_fov: Calibrated horizontal camera field of view in degrees
-    
-    Returns:
-        gap_width: Geometric estimate in meters; not a safety guarantee
-        gap_angle: Angle between objects in degrees
-        is_perpendicular: True if objects are roughly perpendicular to user
-
-    MiDaS relative inverse depth is not a valid input. The application does not
-    currently have calibrated metric depth or camera intrinsics, so it does not
-    use this experimental estimate for guidance.
-    """
-    # Get object centers and depths
+    """Estimate gap geometry from calibrated metric depth and camera field of view."""
     obj1_center_x = (obj1['bbox'][0] + obj1['bbox'][2]) / 2
     obj2_center_x = (obj2['bbox'][0] + obj2['bbox'][2]) / 2
     obj1_depth = obj1['depth_m']
     obj2_depth = obj2['depth_m']
-    
-    # Calculate horizontal angle between objects
-    # Each pixel represents (FOV / frame_width) degrees
+
     degrees_per_pixel = camera_fov / frame_width
     pixel_separation = abs(obj2_center_x - obj1_center_x)
     angle_separation = pixel_separation * degrees_per_pixel
-    
-    # Convert to radians for calculation
     angle_rad = math.radians(angle_separation)
-    
-    # Case 1: Objects at similar depth (perpendicular - easy case)
+
     depth_diff = abs(obj1_depth - obj2_depth)
     avg_depth = (obj1_depth + obj2_depth) / 2
-    
-    is_perpendicular = depth_diff < (avg_depth * 0.2)  # Within 20% depth difference
-    
+    is_perpendicular = depth_diff < (avg_depth * 0.2)
+
     if is_perpendicular:
-        # Simple calculation: gap = depth * tan(angle)
-        # Using average depth since they're roughly at same distance
         gap_width = 2 * avg_depth * math.tan(angle_rad / 2)
     else:
-        # Case 2: Objects at different depths (angled gap)
-        # Use law of cosines to find actual gap distance
-        # Gap forms a triangle with user: d1, d2, gap
-        # gap² = d1² + d2² - 2*d1*d2*cos(angle)
-        gap_width_squared = obj1_depth**2 + obj2_depth**2 - 2*obj1_depth*obj2_depth*math.cos(angle_rad)
+        gap_width_squared = obj1_depth**2 + obj2_depth**2 - 2 * obj1_depth * obj2_depth * math.cos(angle_rad)
         gap_width = math.sqrt(max(0, gap_width_squared))
-        
-        # Adjust for projection angle - gap might be angled toward/away from user
-        # If one object is much closer, the passable width is reduced
         projection_factor = min(obj1_depth, obj2_depth) / max(obj1_depth, obj2_depth)
         gap_width *= projection_factor
-    
+
     return gap_width, angle_separation, is_perpendicular
 
+
 def find_passable_gaps(objs, frame_width, min_gap_width=0.6):
-    """
-    Estimate gaps only for objects with calibrated ``depth_m`` measurements.
-    
-    Args:
-        objs: List of detected objects with bbox, depth, and position
-        frame_width: Width of the frame in pixels
-        min_gap_width: Candidate minimum width in meters
-    
-    Returns:
-        List of passable gaps with properties: {left_obj, right_obj, width, angle, direction}
-    """
+    """Estimate gaps only for objects with calibrated ``depth_m`` measurements."""
     if len(objs) < 2:
         return []
-    
-    # Sort objects by horizontal position (left to right)
+
     sorted_objs = sorted(objs, key=lambda o: (o['bbox'][0] + o['bbox'][2]) / 2)
-    
     passable_gaps = []
-    
-    # Check consecutive objects for gaps
+
     for i in range(len(sorted_objs) - 1):
         left_obj = sorted_objs[i]
         right_obj = sorted_objs[i + 1]
-        
-        # Relative MiDaS inverse depth cannot establish metric range or width.
         if 'depth_m' not in left_obj or 'depth_m' not in right_obj:
             continue
-        
-        # Calculate gap width
+
         gap_width, gap_angle, is_perpendicular = calculate_gap_width(
             left_obj, right_obj, frame_width
         )
-        
-        # Check if gap is passable
         if gap_width >= min_gap_width:
-            # Calculate gap center position (clock position)
             left_center_x = (left_obj['bbox'][0] + left_obj['bbox'][2]) / 2
             right_center_x = (right_obj['bbox'][0] + right_obj['bbox'][2]) / 2
             gap_center_x = (left_center_x + right_center_x) / 2
             position_ratio = gap_center_x / frame_width
-            
-            # Convert to clock position
+
             if position_ratio < 0.08:
                 clock_pos = "9 o'clock"
             elif position_ratio < 0.25:
@@ -136,10 +134,8 @@ def find_passable_gaps(objs, frame_width, min_gap_width=0.6):
                 clock_pos = "2 o'clock"
             else:
                 clock_pos = "3 o'clock"
-            
-            # Calculate confidence based on gap width margin
+
             confidence = min(1.0, (gap_width - min_gap_width) / min_gap_width)
-            
             passable_gaps.append({
                 'left_obj': left_obj,
                 'right_obj': right_obj,
@@ -148,44 +144,40 @@ def find_passable_gaps(objs, frame_width, min_gap_width=0.6):
                 'is_perpendicular': is_perpendicular,
                 'direction': clock_pos,
                 'confidence': confidence,
-                'avg_depth': (left_obj['depth_m'] + right_obj['depth_m']) / 2
+                'avg_depth': (left_obj['depth_m'] + right_obj['depth_m']) / 2,
             })
-    
-    # Sort by confidence (wider gaps first) and closeness
+
     passable_gaps.sort(key=lambda g: (g['confidence'], -g['avg_depth']), reverse=True)
-    
     return passable_gaps
 
+
 def get_relative_direction(current_heading, target_direction):
-    """Calculate relative direction from current heading to target.
-    Returns 'straight', 'slight left', 'left', 'hard left', 'slight right', 'right', 'hard right'"""
-    # Convert clock positions to degrees (12=0, 3=90, 6=180, 9=270)
-    clock_to_deg = {12: 0, 1: 30, 2: 60, 3: 90, 4: 120, 5: 150, 
-                    6: 180, 7: 210, 8: 240, 9: 270, 10: 300, 11: 330}
-    
+    """Calculate relative direction from current heading to target."""
+    clock_to_deg = {
+        12: 0, 1: 30, 2: 60, 3: 90, 4: 120, 5: 150,
+        6: 180, 7: 210, 8: 240, 9: 270, 10: 300, 11: 330,
+    }
     current_deg = clock_to_deg.get(current_heading, 0)
     target_deg = clock_to_deg.get(target_direction, 0)
-    
-    # Calculate shortest angular difference
     diff = (target_deg - current_deg) % 360
     if diff > 180:
         diff -= 360
-    
-    # Categorize the turn
+
     if abs(diff) < 15:
-        return "straight"
+        return 'straight'
     elif -45 < diff < -15:
-        return "slight left"
+        return 'slight left'
     elif -90 < diff <= -45:
-        return "left"
+        return 'left'
     elif diff <= -90:
-        return "hard left"
+        return 'hard left'
     elif 15 < diff < 45:
-        return "slight right"
+        return 'slight right'
     elif 45 <= diff < 90:
-        return "right"
+        return 'right'
     else:
-        return "hard right"
+        return 'hard right'
+
 
 def process(
     video_source,
@@ -200,6 +192,11 @@ def process(
     speech_volume=100,
     speech_rate=0,
     audio_worker=None,
+    conf=0.20,
+    device='auto',
+    precision='fp16',
+    overlay_mode='spatial',
+    spatial_config=None,
 ):
     if skip_depth < 1 or process_every < 1:
         raise ValueError('skip_depth and process_every must be positive')
@@ -210,22 +207,23 @@ def process(
     logf = None
     speaker = audio_worker
     try:
-        det = YoloDetector(weights=yolo_weights, imgsz=imgsz, conf=0.20)
-        tracker = TrackerManager(iou_threshold=0.25, max_age=20)
-        depth = DepthEstimator()
-        spatial_engine = SpatialIntelligence()
+        det = _call_factory(
+            YoloDetector,
+            weights=yolo_weights,
+            imgsz=imgsz,
+            conf=conf,
+            device=device,
+            precision=precision,
+        )
+        tracker = _call_factory(TrackerManager, iou_threshold=0.25, max_age=20)
+        depth = _call_factory(DepthEstimator, device=None if device == 'auto' else device)
+        spatial_engine = _call_factory(SpatialIntelligence, config=spatial_config or SpatialConfig())
 
         if use_mobile:
             mobile_server = MobileServer(host='0.0.0.0', port=8765)
             mobile_server.start()
-            import socket
-
             local_ip = socket.gethostbyname(socket.gethostname())
-            print(f"\n*** Mobile Server Started ***")
-            print(f"Connect your phone to: http://{local_ip}:8000/mobile.html")
-            print(f"WebSocket: ws://{local_ip}:8765")
-            print(f"Waiting for mobile connection...\n")
-            time.sleep(2)
+            logger.info('Mobile WebSocket Server listening at ws://%s:%s', local_ip, mobile_server.actual_port)
 
         if isinstance(video_source, int) or str(video_source).isdigit():
             cap = cv2.VideoCapture(int(video_source))
@@ -239,11 +237,12 @@ def process(
         fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
         output_dir = os.path.dirname(output_path) or '.'
         os.makedirs(output_dir, exist_ok=True)
+        out_width = width * 2 if overlay_mode == 'split' else width
         writer = cv2.VideoWriter(
             output_path,
             cv2.VideoWriter_fourcc(*'mp4v'),
             fps,
-            (width, height),
+            (out_width, height),
         )
         if not writer.isOpened():
             raise RuntimeError(f'Cannot open video output: {output_path}')
@@ -268,6 +267,12 @@ def process(
         last_objs = []
         last_depth_map = None
         last_spatial = None
+        try:
+            sig = inspect.signature(spatial_engine.analyze)
+            supports_tracks = 'tracks' in sig.parameters
+        except (TypeError, ValueError):
+            supports_tracks = False
+
         while True:
             ret, frame = cap.read()
             if not ret:
@@ -280,11 +285,14 @@ def process(
                 if frame_idx % skip_depth == 0 or last_depth_map is None:
                     last_depth_map = depth.estimate(frame, [])
                 tracks = tracker.update(detections, frame_idx)
+                sp_kwargs = {'class_names': det.model.names}
+                if supports_tracks:
+                    sp_kwargs['tracks'] = tracks
                 last_spatial = spatial_engine.analyze(
                     frame.shape,
                     detections,
                     last_depth_map,
-                    class_names=det.model.names,
+                    **sp_kwargs,
                 )
                 used_track_ids = set()
                 last_objs = []
@@ -315,6 +323,7 @@ def process(
                     spatial_obj['polygon'] = None
                     spatial_obj['ttc'] = None
                     last_objs.append(spatial_obj)
+
             alert = audio_guidance.submit(last_spatial)
             audio_status = audio_guidance.status()
             visualization = draw_overlay(
@@ -322,10 +331,12 @@ def process(
                 last_objs,
                 spatial=last_spatial,
                 audio_status=audio_status,
+                overlay_mode=overlay_mode,
+                depth_map=last_depth_map,
             )
             writer.write(visualization)
             if not no_show:
-                cv2.imshow('AccessLens ? Experimental Perception', visualization)
+                cv2.imshow('AccessLens - Spatial Perception', visualization)
                 key = cv2.waitKey(1) & 0xFF
                 if key == ord('q'):
                     break
@@ -334,7 +345,7 @@ def process(
                         not audio_guidance.status()['enabled']
                     )
                     audio_status = audio_guidance.status()
-                    print(f"[AUDIO] Speech {audio_status['state'].lower()}")
+                    logger.info('Audio state changed to %s', audio_status['state'].lower())
 
             log_entry = {
                 'frame': frame_idx,
@@ -348,10 +359,12 @@ def process(
             logf.write(json.dumps(log_entry) + '\n')
 
             if frame_idx % 30 == 0:
-                print(
-                    f'Frame {frame_idx} processed in '
-                    f'{time.time() - started_at:.3f}s, '
-                    f'objects={len(last_objs)}, audio={audio_status["state"]}'
+                logger.info(
+                    'Frame %d processed in %.3fs (objects=%d, audio=%s)',
+                    frame_idx,
+                    time.time() - started_at,
+                    len(last_objs),
+                    audio_status['state'],
                 )
     finally:
         if cap is not None:
@@ -366,50 +379,59 @@ def process(
             mobile_server.stop()
         cv2.destroyAllWindows()
         if output_path:
-            print('Finished. Output at', output_path)
+            logger.info('Finished. Output written to %s', output_path)
 
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser()
+
+def cli(argv=None):
+    parser = argparse.ArgumentParser(description='AccessLens Spatial Perception CLI')
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument('--video', help='Path to video file')
-    group.add_argument('--camera', help='Camera index (0) or IP camera URL (http://...)')
-    parser.add_argument('--yolo', default='yolov8n.pt')
-    parser.add_argument('--output', default='output/out.mp4')
-    parser.add_argument('--imgsz', type=int, default=320)
-    parser.add_argument('--skip_depth', type=int, default=3)
-    parser.add_argument('--process_every', type=int, default=1, help='Process every Nth frame (1=all, 2=every 2nd, 3=every 3rd, etc.)')
+    group.add_argument('--camera', help='Camera index (0) or IP/RTSP URL')
+    parser.add_argument('--config', default=None, help='Optional YAML config file override')
+    parser.add_argument('--yolo', default=None, help='YOLOv8 weights path')
+    parser.add_argument('--output', default='outputs/out.mp4', help='Output video path')
+    parser.add_argument('--imgsz', type=int, default=None, help='YOLO inference size')
+    parser.add_argument('--conf', type=float, default=None, help='Detection confidence threshold')
+    parser.add_argument('--device', default=None, help='Compute device (auto, cuda:0, cpu)')
+    parser.add_argument('--precision', choices=('fp16', 'fp32'), default=None)
+    parser.add_argument('--overlay-mode', choices=('spatial', 'depth', 'split', 'minimal'), default=None)
+    parser.add_argument('--skip_depth', type=int, default=None)
+    parser.add_argument('--process_every', type=int, default=None)
     parser.add_argument('--no-show', action='store_true')
-    parser.add_argument('--mobile', action='store_true', help='Enable mobile companion app for audio/gyro')
-    parser.add_argument(
-        '--no-speech',
-        action='store_true',
-        help='Start muted; press M in the preview window to unmute',
+    parser.add_argument('--mobile', action='store_true', help='Enable mobile companion WebSocket server')
+    parser.add_argument('--no-speech', action='store_true', help='Start muted; press M to toggle')
+    parser.add_argument('--speech-volume', type=int, default=None)
+    parser.add_argument('--speech-rate', type=int, default=None)
+    parser.add_argument('--json-logs', action='store_true', help='Emit structured JSON logs')
+    args = parser.parse_args(argv)
+
+    cfg = load_config(args.config)
+    log_cfg = (
+        dataclasses.replace(cfg.logging, json_format=True)
+        if args.json_logs else cfg.logging
     )
-    parser.add_argument(
-        '--speech-volume',
-        type=int,
-        default=100,
-        help='Speech volume from 0 to 100 (default: 100)',
-    )
-    parser.add_argument(
-        '--speech-rate',
-        type=int,
-        default=0,
-        help='Speech rate adjustment from -10 (slower) to 10 (faster)',
-    )
-    args = parser.parse_args()
-    
+    configure_logging(log_cfg, force=True)
+
     video_source = args.video if args.video else args.camera
     process(
         video_source,
-        args.yolo,
+        args.yolo or cfg.pipeline.yolo_weights,
         args.output,
-        imgsz=args.imgsz,
-        skip_depth=args.skip_depth,
+        imgsz=args.imgsz if args.imgsz is not None else cfg.pipeline.imgsz,
+        skip_depth=args.skip_depth if args.skip_depth is not None else cfg.pipeline.skip_depth,
         no_show=args.no_show,
         use_mobile=args.mobile,
-        process_every=args.process_every,
-        speech_enabled=not args.no_speech,
-        speech_volume=args.speech_volume,
-        speech_rate=args.speech_rate,
+        process_every=args.process_every if args.process_every is not None else cfg.pipeline.process_every,
+        speech_enabled=False if args.no_speech else cfg.audio.enabled,
+        speech_volume=args.speech_volume if args.speech_volume is not None else cfg.audio.volume,
+        speech_rate=args.speech_rate if args.speech_rate is not None else cfg.audio.rate,
+        conf=args.conf if args.conf is not None else cfg.pipeline.conf,
+        device=args.device or cfg.pipeline.device,
+        precision=args.precision or cfg.pipeline.precision,
+        overlay_mode=args.overlay_mode or cfg.pipeline.overlay_mode,
+        spatial_config=cfg.spatial,
     )
+
+
+if __name__ == '__main__':
+    cli()

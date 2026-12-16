@@ -1,20 +1,17 @@
-# Quick Test Script - Test with webcam before using phone
-
+# AccessLens Quick Webcam Test
 Write-Host "================================================" -ForegroundColor Cyan
-Write-Host "   AssistedVision - Quick Webcam Test" -ForegroundColor Cyan
+Write-Host "   AccessLens - Quick Webcam CLI Test" -ForegroundColor Cyan
 Write-Host "================================================" -ForegroundColor Cyan
 Write-Host ""
 
-Write-Host "This will test the system using your computer's webcam (camera 0)" -ForegroundColor Yellow
-Write-Host "Press Ctrl+C to stop the test" -ForegroundColor Yellow
+$PythonExe = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
+if (-not (Test-Path $PythonExe)) {
+    $PythonExe = "python"
+}
+
+New-Item -ItemType Directory -Force -Path (Join-Path $PSScriptRoot "outputs") | Out-Null
+Write-Host "Starting webcam capture (camera 0) using $PythonExe..." -ForegroundColor Yellow
+Write-Host "Press 'q' in the preview window to stop, or 'm' to toggle speech." -ForegroundColor Yellow
 Write-Host ""
 
-Start-Sleep -Seconds 2
-
-# Run with webcam
-& "C:/Users/sdsha/Downloads/AssistedVision-Assisted_vision_Modified/.venv/Scripts/python.exe" src/main.py --camera 0 --yolo yolov8n.pt --output output/test_webcam.mp4
-
-Write-Host ""
-Write-Host "Test completed! Check output/test_webcam.mp4 for results" -ForegroundColor Green
-Write-Host ""
-pause
+& $PythonExe (Join-Path $PSScriptRoot "src\main.py") --camera 0 --yolo yolov8n.pt --output outputs\test_webcam.mp4

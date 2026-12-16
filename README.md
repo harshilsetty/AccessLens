@@ -1,404 +1,203 @@
-# AccessLens — AssistedVision foundation
-![Python Version](https://img.shields.io/badge/Python-3.11.9-blue.svg)
-![Platform](https://img.shields.io/badge/Platform-Windows%2011-lightgrey)
-![YOLOv8](https://img.shields.io/badge/YOLOv8-Object%20Detection-green)
-![MiDaS](https://img.shields.io/badge/MiDaS-Monocular%20Depth-orange)
-![OpenCV](https://img.shields.io/badge/OpenCV-Computer%20Vision-red)
-![License](https://img.shields.io/badge/License-MIT-yellow)
+<div align="center">
+
+# ◉ AccessLens
+
+**Real-Time GPU-Accelerated Spatial Perception & Audio Navigation Studio**
+
+[![CI](https://github.com/harshilsetty/AccessLens/actions/workflows/ci.yml/badge.svg)](https://github.com/harshilsetty/AccessLens/actions/workflows/ci.yml)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg?logo=python&logoColor=white)](https://www.python.org/)
+[![PyTorch CUDA 12.6](https://img.shields.io/badge/PyTorch-CUDA%2012.6%20%7C%20FP16-EE4C2C.svg?logo=pytorch&logoColor=white)](https://pytorch.org/)
+[![YOLOv8n](https://img.shields.io/badge/Detection-YOLOv8n%20FP16-0D9488.svg)](https://github.com/ultralytics/ultralytics)
+[![MiDaS v2.1](https://img.shields.io/badge/Depth-MiDaS%20Small%20Async-EA580C.svg)](https://github.com/isl-org/MiDaS)
+[![Tests](https://img.shields.io/badge/Tests-71%20Passed-10B981.svg)](tests/)
+[![Docker](https://img.shields.io/badge/Docker-CPU%20%26%20GPU-2496ED.svg?logo=docker&logoColor=white)](Dockerfile)
+[![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B.svg)](LICENSE)
+
+*Low-latency spatial scene understanding fusing half-precision YOLOv8n detection, asynchronous MiDaS monocular depth, Kalman-IoU tracking, three-zone corridor risk scoring, prioritized speech guidance, Prometheus telemetry, and mobile PWA streaming.*
+
+[Architecture](docs/ARCHITECTURE.md) · [HTTP & WebSocket API](docs/API.md) · [Deployment Guide](docs/DEPLOYMENT.md) · [Mobile Companion](MOBILE_SETUP.md) · [Changelog](CHANGELOG.md)
+
+</div>
 
 ---
 
-## Project Summary
-**AccessLens** is an experimental computer-vision prototype that processes camera or video input, detects objects, estimates relative inverse depth, computes image-space risk/corridor heuristics, and can issue context-aware audio alerts.
-
-It reuses the open-source [AssistedVision](https://github.com/LNSHRIVAS/AssistedVision) repository and its MIT attribution, and integrates YOLOv8 detection, MiDaS Small relative-depth estimation, Kalman tracking, spatial analysis, asynchronous text-to-speech, and optional mobile audio streaming. It does not provide calibrated distances or verified safe paths.
-
-> **Experimental only:** AccessLens is not certified safe navigation and is not a replacement for a cane, guide dog, or other mobility aid. Its relative-depth ranks, heuristic risks, and image-space candidate corridors may be wrong.
-
-### Phase 5 validation snapshot
-
-- Windows 11, Python 3.11.9, CPU-only PyTorch; the host also has an RTX 3050 6 GB GPU, but CUDA inference was not tested.
-- The Streamlit dashboard processed local video with the actual YOLOv8n and MiDaS Small models and was exercised with an OpenCV webcam input. The webcam path is server-side OpenCV capture; the browser does not open a `getUserMedia` camera stream.
-- PowerShell SAPI completed a dashboard alert without a reported backend error after TTS shutdown was made graceful. A human listening check of audible output was not available, so audible playback quality is not certified.
-- The exact one-clip timing, CPU, and memory observations are recorded in [the Phase 5 validation report](./docs/PHASE_5_FINAL_VALIDATION_REPORT.md); they are smoke-test measurements, not general performance guarantees.
+> [!IMPORTANT]
+> **Experimental Research Aid:** AccessLens computes within-frame **relative inverse-depth ranks** and image-space obstacle-clear corridor scores, not calibrated physical distances in metres. It must not replace a white cane, guide dog, or certified mobility aid.
 
 ---
 
-# Features
+## Key Capabilities
 
-## Object Detection (YOLOv8) -- `src/detection.py`
-- Runs via Ultralytics YOLOv8
-- Analyzes each frame by default; dashboard cadence is configurable
-- Filters predictions by confidence threshold  
-- Produces bounding boxes + class labels  
-
----
-
-## Depth Estimation (MiDaS) -- `src/depth.py`
-- Uses MiDaS Small v2.1
-- Produces full-frame depth map  
-- Uses within-frame relative inverse-depth ranks; larger values indicate relatively closer surfaces
-- Does not provide physical distance estimates
+- **Asynchronous FP16 GPU Pipeline (`58.1 FPS`)** — Decouples MiDaS Small v2.1 inference onto a persistent background thread while running YOLOv8n FP16 detection, 6-state Kalman-IoU tracking, spatial risk fusion, and JPEG encoding on a fast critical path (`~21 ms`).
+- **Warm GPU Model Cache & Live Controls** — `ModelCache` reuses loaded CUDA models across session restarts; adjust confidence, target class presets, risk profiles, and overlay modes (`Spatial`, `Depth`, `Split`, `Minimal`) live without stopping the stream.
+- **Velocity-Aware & Semantic Risk Scoring** — Tracks object trajectories, vertical motion, and bounding-box area expansion (`Approaching` badge) alongside semantic hazard weights for high-priority obstacles.
+- **Low-Latency MJPEG, REST Control & Prometheus Metrics** — Dedicated `TCP_NODELAY` HTTP server exposes `/stream.mjpg`, `/snapshot.jpg`, `/health`, `/metrics`, `/api/state`, `POST /api/control` (optional Bearer token auth), and `/mobile`.
+- **Priority-Queued Audio & Mobile Companion PWA** — Non-blocking priority speech queue with per-class cooldowns, mute controls, bidirectional WebSocket phone alerts, QR pairing, haptic pulses, and gyroscope telemetry.
+- **Session Recording & Audit Exports** — Toggle live `annotated.mp4` + `events.jsonl` + `summary.json` recording, capture one-click JPEG snapshots, and export event logs as JSON or CSV.
+- **Resilient Live Input & Production Ops** — DirectShow/MJPG webcam capture, RTSP/HTTP auto-reconnect with bounded backoff, YAML + `ACCESSLENS_*` env config, rotating JSON/text logs, and CPU/GPU Docker images.
 
 ---
-
-## Multi-Object Tracking -- `tracker.py`
-- Kalman filter based tracker  
-- IoU association + ID persistence  
-- Smooth motion trajectories  
-- Handles temporary occlusions  
-
-
----
-
-## Risk Evaluation -- `src/spatial.py`
-The experimental heuristic risk is computed from:
-
-- within-frame relative inverse depth (MiDaS output; not metres)
-- bbox area (proximity indication)  
-- object vertical position relative to horizon  
-- class-based rules (e.g., people, vehicles)  
-
-The engine generates:
-
-- **high-risk audio warnings**  
-- **relative-proximity awareness messages**
-- **object-position descriptions (“ahead”, “left”, “right”)**
-
----
-
-## Navigation & Path Guidance  
-
-### Obstacle-Clear Corridor Candidates
-- The spatial engine scores LEFT, CENTRE, and RIGHT image regions based on detected-box occupancy.
-- The preferred direction is only a comparative image-space candidate; it is not verified walkable space or a safe direction.
-- No calibrated physical gap width or distance is available.
-
-### Clock-Position Mapping  
-Objects are mapped to **relative angular zones**:  
-- “12 o’clock”  
-- “2 o’clock”  
-- “9 o’clock”  
-for intuitive spoken feedback.
-
----
-
-## Context-Aware Audio Output -- `audio_guidance.py`, `tts.py`, and `mobile_server.py`
-
-Two modes:
-
-### **1) Desktop Mode (default)**
-- Converts the latest spatial-engine scene into a concise, risk-prioritized alert.
-- Uses a bounded background speech worker so synthesis does not block video inference.
-- On Windows, uses PowerShell SAPI; the non-Windows fallback uses `pyttsx3`.
-- Suppresses repeated alerts and gates comparative direction wording on corridor-score margin.
-- Press **M** in the preview to mute/unmute. `--no-speech` starts muted;
-  `--speech-volume 0..100` and `--speech-rate -10..10` adjust desktop speech.
-
-### **2) Mobile Mode (optional for Android)**  
-- Browser-based audio via WebSocket  
-- Phone receives policy-selected alerts while connected; playback is not acknowledged by the server.
-- Phone can send gyro data back for future use
-
-Audio alerts and image-derived direction candidates are fallible experimental
-perception outputs. They do not establish safe or passable routes and must not
-replace a cane, guide dog, or other mobility aid.
-
----
-
-## Mobile Companion (legacy; not verified for this release candidate)
-
-The optional mobile integration is retained but has not been tested end-to-end
-with a physical phone or current mobile browser in Phase 5:
-
-```bash
-python src/main.py --camera 0 --mobile
-```
-Open mobile.html on your phone (must be on the same WiFi).
 
 ## System Architecture
 
-               ┌──────────────────────────────┐
-               │        Camera / Video        │
-               └───────────────┬──────────────┘
-                               ▼
-               ┌──────────────────────────────┐
-               │       YOLOv8 Detection       │
-               └───────────────┬──────────────┘
-                               ▼
-               ┌──────────────────────────────┐
-               │       Kalman Tracking        │
-               └───────────────┬──────────────┘
-                               ▼
-               ┌──────────────────────────────┐
-               │       MiDaS Depth Model      │
-               └───────────────┬──────────────┘
-                               ▼
-      ┌─────────────────────────────────────────────────────┐
-      │    Spatial risk + image-space corridor scoring      │
-      └───────────────┬─────────────────────────────────────┘
-                      ▼
-               ┌──────────────────────────────┐
-               │        Audio Output (TTS)    │
-               └──────────────────────────────┘
-                               ▲
-               ┌──────────────────────────────┐
-               │  Streamlit live dashboard   │
-               └──────────────────────────────┘
-
-# Installation
-
-To set up the environment and run the project, follow these steps:
-
-## Recreate the validated Windows CPU environment
-
-The lock file records the installed Windows/Python 3.11.9 package versions.
-From the repository root in PowerShell:
-
-```powershell
-py -3.11 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install --upgrade pip
-.\.venv\Scripts\python.exe -m pip install -r requirements-lock.txt --extra-index-url https://download.pytorch.org/whl/cpu
+```mermaid
+flowchart LR
+    CAP["Capture (Webcam DShow / Video / RTSP)"] --> DET["YOLOv8n Detection (FP16 CUDA)"]
+    CAP --> DEPTH["MiDaS Small v2.1 (Persistent Async Worker)"]
+    DET --> TRK["6-State Kalman + Hungarian IoU Tracker"]
+    TRK --> SP["SpatialIntelligence (3-Zone Risk + Safe Path)"]
+    DEPTH -. "Atomic Latest Depth Map" .-> SP
+    SP --> VIZ["Overlay Renderer (Spatial / Depth / Split / Minimal)"]
+    SP --> AUD["AudioGuidance (Priority Queue + Cooldowns)"]
+    AUD --> TTS["TTSWorker (Windows SAPI / pyttsx3)"]
+    AUD --> WS["MobileServer (WebSocket PWA + Gyro)"]
+    VIZ --> HTTP["HTTP Server (MJPEG / REST / Health / Prometheus)"]
+    VIZ --> REC["SessionRecorder (MP4 + JSONL + Summary)"]
+    HTTP --> UI["Streamlit Dark-Studio Dashboard"]
 ```
 
-For an existing environment, the checked-in [`requirements.txt`](./requirements.txt)
-pins the direct dependencies. The lock is for the verified CPU configuration;
-do not install a CUDA wheel on top of it without separately validating the
-PyTorch/torchvision pair. First-time model setup also requires Git and network
-access to obtain the pinned MiDaS source/checkpoint and YOLO weights (or have
-those files already cached locally).
+For thread internals, risk equations, and state lifecycles, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-## AccessLens Live Dashboard
+---
 
-The Streamlit dashboard presents the existing local YOLOv8, MiDaS, spatial
-analysis, and asynchronous audio outputs in one interface. It does not create a
-second inference pipeline while a session is running.
+## Hardware-Verified Benchmarks
 
-From the repository root:
+Measured on **Windows 11 · Python 3.11.9 · NVIDIA GeForce RTX 3050 6GB Laptop GPU (CUDA 12.6)** at `640×480` input resolution:
+
+| Execution Configuration | YOLO (ms) | MiDaS (ms) | Post + Encode | Total Critical Path | Throughput (FPS) |
+|---|---:|---:|---:|---:|---:|
+| CPU Baseline (`FP32`, sync depth) | 37.7 | 105.3 (sync) | 13.3 ms | 156.3 ms | 5.6 FPS |
+| RTX 3050 (`FP16`, sync depth) | 19.2 | 34.6 (sync) | 29.6 ms | 83.4 ms | 12.0 FPS |
+| RTX 3050 (`FP16`, async depth loop) | 15.7 | 34.6 (async) | 5.1 ms | **20.8 ms** | **48.0 FPS** |
+| **AccessLens v2.0 `DashboardRuntime` (Cold Cache, 120f)** | 14.69 | Async | 8.37 ms | — | **56.6 FPS** |
+| **AccessLens v2.0 `DashboardRuntime` (Warm Cache, 120f)** | 17.57 | Async | **3.69 ms** | — | **58.1 FPS** |
+
+*Warm `ModelCache` 120-frame stage means: YOLOv8n `17.57 ms`, Kalman tracking `0.17 ms`, spatial analysis `1.28 ms`, overlay rendering `1.51 ms`, JPEG encoding `0.73 ms` (`wall_s: 14.07s`, `error: null`).*
+
+---
+
+## Quick Start
+
+### 1. Local Installation
+
+```powershell
+git clone https://github.com/harshilsetty/AccessLens.git
+cd AccessLens
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+
+# Optional for NVIDIA CUDA 12.6 acceleration:
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
+
+pip install -r requirements.txt
+```
+
+### 2. Launch the Studio Dashboard
 
 ```powershell
 .\.venv\Scripts\python.exe -m streamlit run dashboard.py
 ```
 
-The dashboard opens locally in a browser. Use the sidebar to select a webcam
-index or upload a local video (`mp4`, `avi`, `mov`, `mkv`, or `webm`), choose
-YOLO weights and inference cadence, and start or stop the session. Uploaded
-videos are copied to a temporary local file and removed when processing exits.
-Live output includes the annotated frame, object zones and heuristic risk
-labels, the scene's obstacle-clear image scores, device/model status, audio
-controls, and a short in-memory scene-event history. The audio toggle, volume,
-and speech-rate controls update the existing background TTS worker; no
-additional speech or inference model is loaded.
+Open `http://localhost:8501`, select **Webcam**, **Video file**, or **IP / RTSP Stream** in the sidebar, and press **Start**.
 
-### Dashboard requirements and limitations
-
-- Validated stack: Python 3.11.9, Streamlit 1.68.0, Ultralytics 8.4.230,
-  OpenCV 5.1.0.95, CPU PyTorch 2.15.0+cpu, torchvision 0.29.2+cpu, and
-  `timm` 0.9.12. See `requirements-lock.txt` for the full recorded environment.
-- The camera, YOLO weights, and
-  pinned MiDaS checkpoint/source must also be available locally or downloaded
-  during first model setup.
-- CPU inference is supported. CUDA is used only when the installed PyTorch build
-  and device report it as available. Model/device initialization failures are
-  shown in the dashboard.
-- The dashboard reads webcam frames on the local server with OpenCV; select a
-  camera index that OpenCV can open. It does not ask the browser for camera
-  permission or use browser `getUserMedia`. Webcam 0 was manually exercised on
-  the validation machine; other devices, remote browsers, and drivers are not
-  guaranteed. Video support depends on the OpenCV build and codec.
-- A selected video is uploaded to the local Streamlit process. Keep the
-  dashboard bound to localhost unless network access is intentionally needed.
-- Relative MiDaS output is not metric distance. Risk levels and corridor scores
-  are uncalibrated image heuristics and do not establish floor semantics,
-  traversability, or safe autonomous navigation.
-- AccessLens is experimental assistive perception. It is not certified safe
-  navigation and is not a replacement for a cane, guide dog, or other mobility
-  aid.
-- Speech controls use the local Windows PowerShell SAPI backend. A dashboard
-  alert completed without a backend error during Phase 5, but speech to a
-  listener's satisfaction was not independently verified. If synthesis fails,
-  the dashboard exposes the error and video processing continues.
-
-### Reproducible checks and secondary CLI
-
-Run the automated suite from the repository root:
+### 3. Run via CLI
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe src\main.py --config config\default.yaml --video data\samples\clip.mp4 --output outputs\out.mp4 --no-show
 ```
 
-The original command-line video pipeline remains available:
+### 4. Run via Docker
 
-```powershell
-.\.venv\Scripts\python.exe src\main.py --video data\myvideo.mp4 --yolo yolov8n.pt --output output\result.mp4 --imgsz 320 --skip_depth 3 --process_every 1 --no-show
+```bash
+# CPU deployment
+docker compose up --build accesslens
+
+# NVIDIA GPU deployment
+docker compose --profile gpu up --build accesslens-gpu
 ```
 
-The dashboard's **Webcam** mode is the recommended live-input path. The
-dashboard and CLI both use the same YOLO, MiDaS, spatial, and audio modules.
+---
 
-Third-party packages and model terms are separate from the original MIT
-license. Review [`docs/THIRD_PARTY_NOTICES.md`](./docs/THIRD_PARTY_NOTICES.md)
-before redistributing or deploying; the Ultralytics AGPL/Enterprise choice and
-several pretrained-checkpoint terms still require legal review.
+## HTTP & WebSocket Endpoints
 
-## Project Structure
+Every running session starts an embedded HTTP server on `http://127.0.0.1:<port>` (or LAN IP when Mobile Companion is enabled):
+
+| Endpoint | Method | Purpose |
+|---|---|---|
+| `/stream.mjpg` | `GET` | Live `TCP_NODELAY` `multipart/x-mixed-replace` JPEG stream |
+| `/snapshot.jpg` | `GET` | Latest annotated frame (`image/jpeg`) or `503` if uninitialized |
+| `/health` | `GET` | Liveness, active device status, FPS, and recording state JSON |
+| `/metrics` | `GET` | Prometheus metrics (`?format=json` for structured JSON telemetry) |
+| `/api/state` | `GET` | Current tracked objects, corridor scores, events, and audio status |
+| `/api/control` | `POST` | Remote control (`pause`, `resume`, `mute`, `unmute`, `set_overlay`, `set_conf`, `record_start`, `record_stop`) |
+| `/mobile` | `GET` | Auto-configured AccessLens Mobile Companion PWA |
+
+Full schemas and `curl` examples are documented in [docs/API.md](docs/API.md).
+
+---
+
+## Repository Structure
+
 ```text
 AccessLens/
-├── data/
-│   └── ...                      # Optional user-provided media
-├── dashboard.py                 # Streamlit UI
-│
+├── config/
+│   └── default.yaml            # Centralized pipeline, spatial, audio, server & log settings
+├── docs/
+│   ├── ARCHITECTURE.md         # Concurrency, Kalman tracking, spatial risk & cache internals
+│   ├── API.md                  # HTTP MJPEG, REST control, Prometheus & WebSocket reference
+│   └── DEPLOYMENT.md           # Local CUDA/CPU, Docker Compose, Prometheus & security guide
 ├── src/
-│   ├── main.py                  # Original CLI pipeline
-│   ├── detection.py             # YOLOv8 detection wrapper
-│   ├── depth.py                 # MiDaS depth estimation
-│   ├── tracker.py               # Kalman filter + object tracking
-│   ├── spatial.py               # Zones, relative risk, candidate corridors
-│   ├── audio_guidance.py        # Alert policy and cooldowns
-│   ├── dashboard_runtime.py     # Background dashboard pipeline owner
-│   ├── risk.py                  # Legacy rule-based risk helper
-│   ├── prob_risk.py             # Probabilistic risk scoring (experimental)
-│   ├── path_finder.py           # Gap detection + navigation decision module
-│   ├── instaYOLO_seg.py         # YOLO segmentation (optional module)
-│   ├── tts.py                   # Text-to-speech (Windows SAPI)
-│   ├── viz.py                   # Visualization utilities and drawing
-│   ├── utils.py                 # Helper functions
-│   ├── mobile_server.py         # WebSocket server for phone audio + gyro
-│   └── __init__.py              # Package initializer
-│
-├── mobile.html                  # Mobile companion interface (audio + gyroscope)
-│
-├── requirements.txt             # Pinned direct dependencies
-├── requirements-lock.txt        # Exact validated Windows environment
-├── environment.yml              # Conda environment file (optional)
-│
-├── run.sh                       # Linux run script (optional)
-├── start_mobile.bat             # Windows helper script (mobile mode)
-├── test_webcam.ps1              # Webcam test script for Windows
-│
-├── docs/                        # Phase reports and third-party notices
-├── tests/                       # Automated unit/integration tests
-├── README.md                    # Project documentation
-├── LICENSE                      # MIT license
-└── COMPREHENSIVE_PROJECT_SUMMARY.md  # Full technical write-up
+│   ├── config.py               # Typed AppConfig loader + ACCESSLENS_* env overrides & presets
+│   ├── logging_config.py       # Rotating file & optional JSON structured logging
+│   ├── telemetry.py            # Stage latency, FPS history, psutil/CUDA & Prometheus metrics
+│   ├── detection.py            # YOLOv8n FP16 detector with vectorized box filtering
+│   ├── depth.py                # MiDaS Small v2.1 inverse depth + Inferno colorizer
+│   ├── model_cache.py          # Thread-safe GPU/CPU model cache + warmup
+│   ├── tracker.py              # 6-state Kalman filter + Hungarian IoU + area-growth rate
+│   ├── spatial.py              # 3-zone corridor risk, velocity boost & semantic weights
+│   ├── audio_guidance.py       # Priority alert selector, cooldowns & MobileSpeechSink
+│   ├── tts.py                  # Bounded non-blocking Windows SAPI / pyttsx3 speech worker
+│   ├── mjpeg_server.py         # HTTP MJPEG streamer, REST control, health, metrics & mobile PWA
+│   ├── mobile_server.py        # Bidirectional WebSocket server (fan-out alerts & gyro input)
+│   ├── recorder.py             # Session MP4 + JSONL event + summary.json recorder
+│   ├── viz.py                  # Spatial, Depth, Split & Minimal overlay renderers
+│   ├── dashboard_runtime.py    # Thread-safe inference orchestrator & reconnect manager
+│   └── main.py                 # CLI entrypoint
+├── tests/                      # 71 automated unit & integration tests
+├── .github/                    # GitHub Actions CI, issue/PR templates & Dependabot
+├── dashboard.py                # Minimal dark-studio Streamlit UI
+├── mobile.html                 # Mobile Companion PWA (HUD, audio, haptics, gyro, video)
+├── Dockerfile                  # Multi-purpose CPU/GPU container image
+├── docker-compose.yml          # CPU & NVIDIA GPU Compose services
+└── pyproject.toml              # Package metadata, pytest & ruff config
 ```
-
-# Legacy CLI and mobile instructions
-
-In addition to the recommended Streamlit dashboard, the original CLI can run:
-
-1. **Real-time mode using your webcam**
-2. **Offline mode using a video file**
-3. **Optional legacy mobile mode** (not verified in Phase 5)
 
 ---
 
-## Option 1 — Run in Real-Time with Your Webcam
-
-### Steps:
-1. Connect your webcam.
-2. Open a terminal inside the project folder.
-3. Run the command below:
+## Testing & Verification
 
 ```powershell
-.\.venv\Scripts\python.exe src\main.py --camera 0 --yolo yolov8n.pt --output output\webcam_output.mp4 --imgsz 320 --skip_depth 3 --process_every 1
+.\.venv\Scripts\python.exe -m compileall -q src dashboard.py tests
+.\.venv\Scripts\python.exe -m pytest -v
 ```
 
-## Option 2 — Run the System on a Video File
-
-Step 1 — Put your video inside the data/ folder:
-```powershell
-data/myvideo.mp4
-```
-
-Step 2 — Run this command:
-```powershell
-.\.venv\Scripts\python.exe src\main.py --video data\myvideo.mp4 --yolo yolov8n.pt --output output\result.mp4 --imgsz 320 --skip_depth 3 --process_every 1 --no-show
-```
-
-## Option 3 — Android Mobile Mode (Phone Camera + Phone Audio + Gyroscope)
-
-> **Validation status:** Mobile phone camera, audio, and gyroscope integration
-> were not tested in Phase 5; do not treat the instructions below as verified
-> support.
-
-In this mode, your **Android phone acts as the camera and audio device**, while your laptop runs all computer vision and navigation logic.
+Latest verified suite run: **`71 passed in 9.46s`** across unit, REST/MJPEG API, WebSocket integration, recorder, configuration, telemetry, and runtime suites.
 
 ---
 
-### 1. Set up the Android phone camera (IP Webcam)
+## Documentation Index
 
-1. On your Android phone, install **“IP Webcam”** from the Google Play Store.
-2. Open the app and scroll down to **“Start server”**.
-3. Tap **Start server**.
-4. At the bottom of the screen, you will see a URL like:
+- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — Pipeline threading, Kalman tracking, spatial risk model, and GPU memory lifecycle
+- **[docs/API.md](docs/API.md)** — REST, MJPEG, Prometheus, and WebSocket protocol specifications
+- **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)** — Production installation, configuration matrix, Docker, and observability
+- **[MOBILE_SETUP.md](MOBILE_SETUP.md)** — Phone pairing via QR code, iOS/Android permissions, and LAN troubleshooting
+- **[CONTRIBUTING.md](CONTRIBUTING.md)** · **[SECURITY.md](SECURITY.md)** · **[CHANGELOG.md](CHANGELOG.md)**
 
-```text
-http://192.168.0.15:8080/video
-```
-This is your phone camera stream URL.
-You will use this in the --camera argument.
+---
 
-Make sure the phone and laptop are on the same WiFi network.
+## Authors & License
 
-### 2. Start AssistedVision on the laptop (using phone camera)
-In a terminal on your laptop, inside the project folder, run:
-```bash
-python src/main.py \
-  --camera http://PHONE_IP:8080/video \
-  --yolo yolov8n.pt \
-  --mobile
-```
-Example:
-```bash
-python src/main.py --camera http://192.168.0.15:8080/video --yolo yolov8n.pt --mobile
-```
-This will:
+- **Harshil Somisetty** — Core GPU/Async Runtime, MJPEG/REST API, Telemetry, Studio UI & Packaging
+- **Smriti Kumari Tarway** — Kalman Tracking, Three-Zone Spatial Risk, Audio Guidance & Verification
 
-Use the Android phone camera as the video source
-
-Run YOLOv8, depth estimation, tracking, risk analysis, and navigation on the laptop
-
-Start the mobile communication server for audio + gyroscope
-
-### 3. Serve the mobile companion page from the laptop
-
-From the project root on the laptop, start a simple HTTP server:
-```bash
-python -m http.server 8000
-```
-This makes mobile.html available over the network.
-
-### 4. Connect the Android phone to the mobile companion
-
-1. On the same Android phone, open Chrome.
-2. In the address bar, go to:
-```text
-http://YOUR_PC_IP:8000/mobile.html
-```
-For example:
-```text
-http://192.168.0.20:8000/mobile.html
-```
-3. When the page loads, allow:
-   3.1 Motion / gyroscope access
-   3.2 Audio permissions if prompted
-
-4. The status on the page should indicate that the phone is connected to the PC.
-
-### Optional performance settings (recommended for mobile mode)
-
-If the stream is slow, you can add:
-```bash
---imgsz 320 --skip-depth 5 --process-every 2
-```
-Example:
-```bash
-python src/main.py \
-  --camera http://192.168.0.15:8080/video \
-  --yolo yolov8n.pt \
-  --mobile \
-  --imgsz 320 \
-  --skip-depth 5 \
-  --process-every 2
-```
+Licensed under the [MIT License](LICENSE).

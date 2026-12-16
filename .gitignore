@@ -1,4 +1,3 @@
- 
 __pycache__/
 *.pyc
 *.pyo
@@ -17,3 +16,10 @@ venv/
 *.zip
 *.tar
 .cache/
+.pytest_cache/
+logs/
+outputs/
+output/
+runs/
+Submission Docs/
+~$*.docx
