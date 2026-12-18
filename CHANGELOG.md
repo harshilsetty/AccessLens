@@ -33,4 +33,4 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [1.0.0] — 2026-12-15
 
 ### Added
-- Initial **AccessLens** release featuring GPU FP16 YOLOv8n detection, asynchronous MiDaS Small monocular depth estimation, 6-state Kalman-IoU tracking, three-zone spatial risk scoring, priority TTS guidance, `TCP_NODELAY` MJPEG streaming, and minimal dark-studio Streamlit UI with Pause/Resume support (`55` passing tests).
+- Initial **AccessLens** release featuring GPU FP16 YOLOv8n detection, asynchronous MiDaS Small monocular depth estimation, 6-state Kalman-IoU tracking, three-zone spatial risk scoring, priority TTS guidance, `TCP_NODELAY` MJPEG streaming, and minimal dark-studio Streamlit UI with Pause/Resume support.

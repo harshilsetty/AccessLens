@@ -9,13 +9,18 @@
 [![PyTorch CUDA 12.6](https://img.shields.io/badge/PyTorch-CUDA%2012.6%20%7C%20FP16-EE4C2C.svg?logo=pytorch&logoColor=white)](https://pytorch.org/)
 [![YOLOv8n](https://img.shields.io/badge/Detection-YOLOv8n%20FP16-0D9488.svg)](https://github.com/ultralytics/ultralytics)
 [![MiDaS v2.1](https://img.shields.io/badge/Depth-MiDaS%20Small%20Async-EA580C.svg)](https://github.com/isl-org/MiDaS)
-[![Tests](https://img.shields.io/badge/Tests-71%20Passed-10B981.svg)](tests/)
 [![Docker](https://img.shields.io/badge/Docker-CPU%20%26%20GPU-2496ED.svg?logo=docker&logoColor=white)](Dockerfile)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B.svg)](LICENSE)
 
 *Low-latency spatial scene understanding fusing half-precision YOLOv8n detection, asynchronous MiDaS monocular depth, Kalman-IoU tracking, three-zone corridor risk scoring, prioritized speech guidance, Prometheus telemetry, and mobile PWA streaming.*
 
 [Architecture](docs/ARCHITECTURE.md) · [HTTP & WebSocket API](docs/API.md) · [Deployment Guide](docs/DEPLOYMENT.md) · [Mobile Companion](MOBILE_SETUP.md) · [Changelog](CHANGELOG.md)
+
+<br/>
+
+![AccessLens Live Interactive Demo](docs/media/demo-preview.gif)
+
+**[Watch Full Walkthrough Video (MP4)](docs/media/demo-walkthrough.mp4)**
 
 </div>
 
@@ -40,6 +45,11 @@
 
 ## System Architecture
 
+![AccessLens System Architecture](docs/media/00_AccessLens_System_Architecture.png)
+
+<details>
+<summary>Interactive Mermaid Pipeline Graph</summary>
+
 ```mermaid
 flowchart LR
     CAP["Capture (Webcam DShow / Video / RTSP)"] --> DET["YOLOv8n Detection (FP16 CUDA)"]
@@ -56,7 +66,21 @@ flowchart LR
     HTTP --> UI["Streamlit Dark-Studio Dashboard"]
 ```
 
+</details>
+
 For thread internals, risk equations, and state lifecycles, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+---
+
+## Interface & Visual Gallery
+
+| Mode / Surface | Preview | Highlights |
+|---|---|---|
+| **Studio Dark UI (Spatial)** | ![AccessLens Studio Spatial Live](docs/media/01_AccessLens_Studio_Spatial_Live.png) | Live 3-zone corridor clearance meters, active object track table, risk tiers, and priority audio alert status. |
+| **Split Depth & Telemetry** | ![AccessLens Split Depth and Telemetry](docs/media/02_AccessLens_Split_Depth_and_Telemetry.png) | Side-by-side spatial bounding-box risk overlay + MiDaS Inferno relative depth map with live FPS & stage latency charts. |
+| **High-Contrast & Mobile QR** | ![AccessLens High-Contrast Audio Accessibility](docs/media/03_AccessLens_HighContrast_Audio_Accessibility.png) | High-contrast accessibility theme, speech volume/rate controls, scannable LAN QR pairing, and timestamped event logs. |
+| **Mobile Companion PWA** | ![AccessLens Mobile Companion PWA](docs/media/04_AccessLens_Mobile_Companion_PWA.png) | Smartphone WebSocket HUD showing clearer candidate corridor, clearance bars, spoken guidance banner, and live video preview. |
+| **HTTP Health Endpoint** | ![AccessLens API Health Endpoint](docs/media/05_AccessLens_API_Health_Endpoint.png) | `GET /health` JSON payload reporting liveness, FPS, frame counter, active CUDA/CPU devices, and recording status. |
 
 ---
 
@@ -92,6 +116,8 @@ pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
 pip install -r requirements.txt
 ```
 
+> For Conda environments on Linux/Windows, see [environment.yml](environment.yml).
+
 ### 2. Launch the Studio Dashboard
 
 ```powershell
@@ -100,10 +126,20 @@ pip install -r requirements.txt
 
 Open `http://localhost:8501`, select **Webcam**, **Video file**, or **IP / RTSP Stream** in the sidebar, and press **Start**.
 
-### 3. Run via CLI
+### 3. CLI & Convenience Launchers
 
 ```powershell
+# Direct CLI execution
 .\.venv\Scripts\python.exe src\main.py --config config\default.yaml --video data\samples\clip.mp4 --output outputs\out.mp4 --no-show
+
+# Quick webcam test (Windows PowerShell)
+.\test_webcam.ps1
+
+# Static mobile companion + CLI launcher (Windows)
+.\start_mobile.bat
+
+# Linux / macOS batch CLI wrapper
+bash run.sh data/samples/clip.mp4 yolov8n.pt outputs/out.mp4
 ```
 
 ### 4. Run via Docker
@@ -112,7 +148,7 @@ Open `http://localhost:8501`, select **Webcam**, **Video file**, or **IP / RTSP 
 # CPU deployment
 docker compose up --build accesslens
 
-# NVIDIA GPU deployment
+# NVIDIA GPU deployment (requires NVIDIA Container Toolkit)
 docker compose --profile gpu up --build accesslens-gpu
 ```
 
@@ -140,48 +176,75 @@ Full schemas and `curl` examples are documented in [docs/API.md](docs/API.md).
 
 ```text
 AccessLens/
+├── .github/
+│   ├── ISSUE_TEMPLATE/         # Bug report & feature request templates
+│   ├── workflows/ci.yml        # GitHub Actions syntax & pytest CI workflow
+│   ├── PULL_REQUEST_TEMPLATE.md
+│   └── dependabot.yml
 ├── config/
 │   └── default.yaml            # Centralized pipeline, spatial, audio, server & log settings
+├── data/
+│   ├── processed/.gitkeep      # Processed outputs placeholder
+│   ├── raw/.gitkeep            # Raw media placeholder
+│   └── samples/.gitkeep        # Sample clips placeholder
 ├── docs/
+│   ├── media/                  # Architecture diagram, screenshots & demo GIF/MP4
 │   ├── ARCHITECTURE.md         # Concurrency, Kalman tracking, spatial risk & cache internals
 │   ├── API.md                  # HTTP MJPEG, REST control, Prometheus & WebSocket reference
 │   └── DEPLOYMENT.md           # Local CUDA/CPU, Docker Compose, Prometheus & security guide
 ├── src/
-│   ├── config.py               # Typed AppConfig loader + ACCESSLENS_* env overrides & presets
-│   ├── logging_config.py       # Rotating file & optional JSON structured logging
-│   ├── telemetry.py            # Stage latency, FPS history, psutil/CUDA & Prometheus metrics
-│   ├── detection.py            # YOLOv8n FP16 detector with vectorized box filtering
-│   ├── depth.py                # MiDaS Small v2.1 inverse depth + Inferno colorizer
-│   ├── model_cache.py          # Thread-safe GPU/CPU model cache + warmup
-│   ├── tracker.py              # 6-state Kalman filter + Hungarian IoU + area-growth rate
-│   ├── spatial.py              # 3-zone corridor risk, velocity boost & semantic weights
+│   ├── __init__.py
 │   ├── audio_guidance.py       # Priority alert selector, cooldowns & MobileSpeechSink
-│   ├── tts.py                  # Bounded non-blocking Windows SAPI / pyttsx3 speech worker
+│   ├── config.py               # Typed AppConfig loader + ACCESSLENS_* env overrides & presets
+│   ├── dashboard_runtime.py    # Thread-safe inference orchestrator & reconnect manager
+│   ├── depth.py                # MiDaS Small v2.1 inverse depth + Inferno colorizer
+│   ├── detection.py            # YOLOv8n FP16 detector with vectorized box filtering
+│   ├── instaYOLO_seg.py        # Polygon contour resampling helper
+│   ├── logging_config.py       # Rotating file & optional JSON structured logging
+│   ├── main.py                 # CLI entrypoint
 │   ├── mjpeg_server.py         # HTTP MJPEG streamer, REST control, health, metrics & mobile PWA
 │   ├── mobile_server.py        # Bidirectional WebSocket server (fan-out alerts & gyro input)
+│   ├── model_cache.py          # Thread-safe GPU/CPU model cache + warmup
+│   ├── path_finder.py          # Experimental grid-based path helper
+│   ├── prob_risk.py            # Probabilistic risk modeling utilities
 │   ├── recorder.py             # Session MP4 + JSONL event + summary.json recorder
-│   ├── viz.py                  # Spatial, Depth, Split & Minimal overlay renderers
-│   ├── dashboard_runtime.py    # Thread-safe inference orchestrator & reconnect manager
-│   └── main.py                 # CLI entrypoint
-├── tests/                      # 71 automated unit & integration tests
-├── .github/                    # GitHub Actions CI, issue/PR templates & Dependabot
-├── dashboard.py                # Minimal dark-studio Streamlit UI
-├── mobile.html                 # Mobile Companion PWA (HUD, audio, haptics, gyro, video)
+│   ├── risk.py                 # Legacy heuristic risk helper
+│   ├── spatial.py              # 3-zone corridor risk, velocity boost & semantic weights
+│   ├── telemetry.py            # Stage latency, FPS history, psutil/CUDA & Prometheus metrics
+│   ├── tracker.py              # 6-state Kalman filter + Hungarian IoU + area-growth rate
+│   ├── tts.py                  # Bounded non-blocking Windows SAPI / pyttsx3 speech worker
+│   ├── utils.py                # Shared geometry & IoU utilities
+│   └── viz.py                  # Spatial, Depth, Split & Minimal overlay renderers
+├── tests/                      # Automated unit & integration test suite
+├── .dockerignore
+├── .env.example                # Optional ACCESSLENS_* environment variable template
+├── .gitignore
+├── CHANGELOG.md                # Release history
+├── CODE_OF_CONDUCT.md          # Community standards
+├── CONTRIBUTING.md             # Developer setup & PR guidelines
 ├── Dockerfile                  # Multi-purpose CPU/GPU container image
+├── LICENSE                     # MIT License
+├── MOBILE_SETUP.md             # Phone pairing & LAN troubleshooting guide
+├── SECURITY.md                 # Security policy & privacy guarantees
+├── dashboard.py                # Minimal dark-studio Streamlit UI
 ├── docker-compose.yml          # CPU & NVIDIA GPU Compose services
-└── pyproject.toml              # Package metadata, pytest & ruff config
+├── environment.yml             # Conda environment specification
+├── mobile.html                 # Mobile Companion PWA (HUD, audio, haptics, gyro, video)
+├── pyproject.toml              # Package metadata, pytest & ruff config
+├── requirements.txt            # Python runtime dependencies
+├── run.sh                      # Linux/macOS CLI wrapper
+├── start_mobile.bat            # Windows Mobile Companion + CLI launcher
+└── test_webcam.ps1             # Windows PowerShell quick webcam test script
 ```
 
 ---
 
-## Testing & Verification
+## Development & Testing
 
 ```powershell
 .\.venv\Scripts\python.exe -m compileall -q src dashboard.py tests
 .\.venv\Scripts\python.exe -m pytest -v
 ```
-
-Latest verified suite run: **`71 passed in 9.46s`** across unit, REST/MJPEG API, WebSocket integration, recorder, configuration, telemetry, and runtime suites.
 
 ---
 
