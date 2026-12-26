@@ -254,3 +254,60 @@ def test_metric_depth_spatial_and_audio_distance_reporting():
     assert '1.2 metres away' in alert['message'] or '1.3 metres away' in alert['message']
 
 
+def test_bytetrack_two_stage_recovers_low_conf_occlusion_and_ignores_noise():
+    tracker = TrackerManager(high_conf_thresh=0.45, low_conf_thresh=0.15)
+    # Confirm track on frames 1-2 with high confidence
+    tracker.update([[50, 50, 120, 150, 0.90, 0]], frame_idx=1)
+    t2 = tracker.update([[52, 50, 122, 150, 0.88, 0]], frame_idx=2)
+    assert len(t2) == 1 and t2[0]['id'] == 0
+
+    # Frame 3: target drops to low confidence (partial occlusion) + unrelated low-conf noise far away
+    t3 = tracker.update([
+        [54, 51, 124, 151, 0.22, 0],
+        [400, 300, 450, 360, 0.20, 2],
+    ], frame_idx=3)
+    assert len(t3) == 1
+    assert t3[0]['id'] == 0  # Recovered via stage-2 ByteTrack; noise did NOT spawn a new track
+
+
+def test_walkable_segmenter_floor_and_dropoff_detection():
+    from segmentation import WalkableSurfaceSegmenter
+
+    seg = WalkableSurfaceSegmenter()
+    frame = np.full((120, 240, 3), (110, 120, 115), dtype=np.uint8)
+    # Smooth floor depth ramp (1.0m at bottom to 3.5m at top)
+    smooth_depth = np.tile(np.linspace(3.5, 1.0, 120, dtype=np.float32)[:, None], (1, 240))
+    res_smooth = seg.segment(frame, smooth_depth, detections=[], depth_is_metric=True)
+    assert res_smooth['overall_coverage'] > 0.5
+    assert res_smooth['dropoff_warning'] is False
+
+    # Abrupt 1.5m step drop-off in lower centre walking corridor
+    cliff_depth = smooth_depth.copy()
+    cliff_depth[95:, 60:180] = 3.2
+    res_cliff = seg.segment(frame, cliff_depth, detections=[], depth_is_metric=True)
+    assert res_cliff['dropoff_warning'] is True
+
+
+def test_binaural_stereo_panning_left_and_right():
+    import io
+    import wave
+    from spatial_audio import BinauralCueEngine, synthesize_binaural_wav
+
+    def rms_lr(wav_bytes):
+        with wave.open(io.BytesIO(wav_bytes), 'rb') as wf:
+            assert wf.getnchannels() == 2
+            samples = np.frombuffer(wf.readframes(wf.getnframes()), dtype='<i2').reshape(-1, 2).astype(np.float32)
+        return float(np.sqrt(np.mean(samples[:, 0] ** 2))), float(np.sqrt(np.mean(samples[:, 1] ** 2)))
+
+    l_rms_left, r_rms_left = rms_lr(synthesize_binaural_wav(zone='LEFT', priority='HIGH'))
+    l_rms_right, r_rms_right = rms_lr(synthesize_binaural_wav(zone='RIGHT', priority='HIGH'))
+    assert l_rms_left > r_rms_left * 3.0
+    assert r_rms_right > l_rms_right * 3.0
+
+    played = []
+    engine = BinauralCueEngine(enabled=True, player=lambda data, **kw: played.append((len(data), kw)))
+    assert engine.play_cue(zone='LEFT', priority='HIGH', volume=80) is True
+    assert len(played) == 1 and played[0][1]['zone'] == 'LEFT'
+
+
+

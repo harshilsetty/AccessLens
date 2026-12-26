@@ -16,7 +16,9 @@ try:
     from .mobile_server import MobileServer
     from .model_cache import default_model_cache
     from .recorder import SessionRecorder, save_snapshot_bytes, save_snapshot_file
+    from .segmentation import WalkableSurfaceSegmenter
     from .spatial import SpatialConfig, SpatialIntelligence
+    from .spatial_audio import BinauralCueEngine
     from .telemetry import RuntimeTelemetry
     from .utils import iou
     from .viz import draw_overlay
@@ -27,7 +29,9 @@ except ImportError:
     from mobile_server import MobileServer
     from model_cache import default_model_cache
     from recorder import SessionRecorder, save_snapshot_bytes, save_snapshot_file
+    from segmentation import WalkableSurfaceSegmenter
     from spatial import SpatialConfig, SpatialIntelligence
+    from spatial_audio import BinauralCueEngine
     from telemetry import RuntimeTelemetry
     try:
         from src.utils import iou
@@ -97,6 +101,8 @@ class DashboardRuntime:
         auto_record=False,
         max_frame_width=640,
         jpeg_quality=80,
+        enable_floor_seg=False,
+        enable_binaural_cues=False,
     ):
         if skip_depth < 1 or process_every < 1:
             raise ValueError('skip_depth and process_every must be positive')
@@ -142,6 +148,10 @@ class DashboardRuntime:
         self.auto_record = bool(auto_record)
         self.max_frame_width = max(64, int(max_frame_width))
         self.jpeg_quality = max(1, min(100, int(jpeg_quality)))
+        self.enable_floor_seg = bool(enable_floor_seg)
+        self.enable_binaural_cues = bool(enable_binaural_cues)
+        self._segmenter = WalkableSurfaceSegmenter()
+        self._binaural = BinauralCueEngine(enabled=self.enable_binaural_cues)
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -427,6 +437,7 @@ class DashboardRuntime:
             depth_version = 0
             last_scene = None
             last_objects = []
+            last_walkable_mask = None
             smoothed_fps = 0.0
             cuda_available = self._cuda_available(detector, depth_estimator)
             is_webcam = self._is_webcam_source()
@@ -528,10 +539,15 @@ class DashboardRuntime:
                     'depth_is_metric' in analyze_sig.parameters
                     or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in analyze_sig.parameters.values())
                 )
+                spatial_supports_walkable = (
+                    'walkable_info' in analyze_sig.parameters
+                    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in analyze_sig.parameters.values())
+                )
             except (TypeError, ValueError):
                 spatial_supports_tracks = False
                 spatial_supports_depth_ver = False
                 spatial_supports_metric = False
+                spatial_supports_walkable = False
 
             last_grab_seq = 0
             consecutive_drops = 0
@@ -632,13 +648,27 @@ class DashboardRuntime:
                     self._telemetry.record_stage('tracking', (time.perf_counter() - t_trk) * 1000.0)
 
                     t_sp = time.perf_counter()
+                    is_metric_depth = bool(getattr(depth_estimator, 'is_metric', False))
+                    walkable_info = None
+                    if self.enable_floor_seg:
+                        try:
+                            walkable_info = self._segmenter.segment(
+                                frame,
+                                last_depth,
+                                detections=detections,
+                                depth_is_metric=is_metric_depth,
+                            )
+                        except Exception:
+                            logger.exception('Walkable surface segmentation failed')
                     spatial_kwargs = {'class_names': detector.model.names}
                     if spatial_supports_tracks:
                         spatial_kwargs['tracks'] = tracks
                     if spatial_supports_depth_ver:
                         spatial_kwargs['depth_version'] = depth_version
                     if spatial_supports_metric:
-                        spatial_kwargs['depth_is_metric'] = bool(getattr(depth_estimator, 'is_metric', False))
+                        spatial_kwargs['depth_is_metric'] = is_metric_depth
+                    if spatial_supports_walkable and walkable_info is not None:
+                        spatial_kwargs['walkable_info'] = walkable_info
                     last_scene = spatial_engine.analyze(
                         frame.shape,
                         detections,
@@ -649,6 +679,16 @@ class DashboardRuntime:
                     self._telemetry.record_stage('spatial', (time.perf_counter() - t_sp) * 1000.0)
 
                     alert = audio_guidance.submit(last_scene)
+                    if alert is not None and self.audio_enabled and self.enable_binaural_cues:
+                        alert_zone = (
+                            last_objects[0].get('zone', 'CENTRE')
+                            if last_objects else last_scene.get('preferred_direction', 'CENTRE')
+                        )
+                        self._binaural.play_cue(
+                            zone=alert_zone,
+                            priority=alert.get('category', 'MEDIUM'),
+                            volume=self.audio_volume,
+                        )
                     if mobile_server is not None and mobile_server.is_connected():
                         if alert is not None:
                             mobile_server.send_audio_command(
@@ -683,6 +723,8 @@ class DashboardRuntime:
                     overlay_mode = self.overlay_mode
 
                 t_ov = time.perf_counter()
+                if scene_updated:
+                    last_walkable_mask = walkable_info['walkable_mask'] if walkable_info is not None else None
                 annotated = draw_overlay(
                     frame,
                     last_objects,
@@ -691,6 +733,7 @@ class DashboardRuntime:
                     overlay_mode=overlay_mode,
                     depth_map=last_depth,
                     fps=smoothed_fps if smoothed_fps > 0 else None,
+                    walkable_mask=last_walkable_mask if self.enable_floor_seg else None,
                 )
                 self._telemetry.record_stage('overlay', (time.perf_counter() - t_ov) * 1000.0)
 

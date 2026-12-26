@@ -392,11 +392,44 @@
             });
         }
 
+        let audioCtx = null;
+
+        function playBinauralCue(side, urgency) {
+            try {
+                const AudioCtx = window.AudioContext || window.webkitAudioContext;
+                if (!AudioCtx) return;
+                if (!audioCtx) audioCtx = new AudioCtx();
+                if (audioCtx.state === 'suspended') audioCtx.resume();
+                const osc = audioCtx.createOscillator();
+                const gain = audioCtx.createGain();
+                const panner = audioCtx.createStereoPanner ? audioCtx.createStereoPanner() : null;
+                osc.type = 'sine';
+                osc.frequency.value = urgency > 0.7 ? 760 : 520;
+                const s = String(side || '').toUpperCase();
+                if (panner) {
+                    panner.pan.value = s === 'LEFT' ? -0.85 : s === 'RIGHT' ? 0.85 : 0.0;
+                }
+                gain.gain.setValueAtTime(0.001, audioCtx.currentTime);
+                gain.gain.exponentialRampToValueAtTime(0.22, audioCtx.currentTime + 0.02);
+                gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.16);
+                osc.connect(gain);
+                if (panner) {
+                    gain.connect(panner);
+                    panner.connect(audioCtx.destination);
+                } else {
+                    gain.connect(audioCtx.destination);
+                }
+                osc.start();
+                osc.stop(audioCtx.currentTime + 0.17);
+            } catch (e) {}
+        }
+
         function handleAudioCommand(data) {
             const text = data.text || '';
             const urgency = Number(data.urgency || 0);
             messageText.textContent = text;
             urgencyBar.style.width = Math.round(Math.max(0, Math.min(1, urgency)) * 100) + '%';
+            playBinauralCue(data.side, urgency);
 
             if ('speechSynthesis' in window && text) {
                 const utterance = new SpeechSynthesisUtterance(text);

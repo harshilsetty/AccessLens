@@ -369,6 +369,8 @@ def _init_state():
         'class_preset': 'All Obstacles',
         'velocity_boost': _APP_CONFIG.spatial.enable_velocity_boost,
         'semantic_weights': _APP_CONFIG.spatial.enable_semantic_weights,
+        'floor_seg': True,
+        'binaural_cues': True,
         'high_contrast': False,
         'mobile_enabled': _APP_CONFIG.server.mobile_enabled,
         'auto_record': _APP_CONFIG.recording.auto_record,
@@ -875,6 +877,8 @@ def main():
 
         st.markdown('#### Audio')
         audio_enabled = st.toggle('Speech alerts', key='audio_enabled')
+        binaural_cues = st.toggle('3D binaural stereo cues', key='binaural_cues', disabled=not audio_enabled)
+        floor_seg = st.toggle('Walkable floor & drop-off HUD', key='floor_seg')
         audio_volume = st.slider(
             'Volume',
             min_value=0,
@@ -1037,6 +1041,8 @@ def main():
                     reconnect_delay_s=_APP_CONFIG.pipeline.reconnect_delay_s,
                     recording_dir=_APP_CONFIG.recording.output_dir,
                     auto_record=bool(auto_record),
+                    enable_floor_seg=bool(floor_seg),
+                    enable_binaural_cues=bool(binaural_cues),
                 )
                 new_runtime.start()
                 with _ACTIVE_RUNTIME_LOCK:

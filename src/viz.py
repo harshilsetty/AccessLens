@@ -35,6 +35,7 @@ def draw_overlay(
     overlay_mode='spatial',
     depth_map=None,
     fps=None,
+    walkable_mask=None,
 ):
     if spatial is not None:
         return draw_spatial_overlay(
@@ -44,6 +45,7 @@ def draw_overlay(
             overlay_mode=overlay_mode,
             depth_map=depth_map,
             fps=fps,
+            walkable_mask=walkable_mask,
         )
 
     vis = frame.copy()
@@ -261,9 +263,16 @@ def _draw_banners(vis, spatial, audio_status=None, fps=None):
     )
 
 
-def _render_spatial_panel(frame, spatial, audio_status=None, fps=None):
+def _render_spatial_panel(frame, spatial, audio_status=None, fps=None, walkable_mask=None):
     vis = frame.copy()
     height, width = vis.shape[:2]
+    if walkable_mask is not None and walkable_mask.shape[:2] == (height, width):
+        floor_bool = walkable_mask > 0
+        if np.any(floor_bool):
+            vis[floor_bool] = (
+                vis[floor_bool].astype(np.float32) * 0.80
+                + np.array([45.0, 190.0, 95.0], dtype=np.float32) * 0.20
+            ).astype(np.uint8)
     corridor_left, corridor_top, corridor_right, corridor_bottom = spatial['corridor_roi']
     scores = spatial['corridor_scores']
     preferred = spatial['preferred_direction']
@@ -307,6 +316,13 @@ def _render_spatial_panel(frame, spatial, audio_status=None, fps=None):
 
     _draw_boxes(vis, spatial['objects'], width, compact=False)
     _draw_banners(vis, spatial, audio_status=audio_status, fps=fps)
+    if spatial.get('dropoff_warning'):
+        warn_text = 'CAUTION: SURFACE DROP-OFF / STEP AHEAD'
+        tw = cv2.getTextSize(warn_text, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)[0][0]
+        wx = max(8, (width - tw) // 2)
+        wy = max(92, height - 42)
+        cv2.rectangle(vis, (wx - 8, wy - 20), (min(width - 4, wx + tw + 8), wy + 6), (0, 0, 210), -1)
+        cv2.putText(vis, warn_text, (wx, wy), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2, cv2.LINE_AA)
     return vis
 
 
@@ -347,6 +363,7 @@ def draw_spatial_overlay(
     overlay_mode='spatial',
     depth_map=None,
     fps=None,
+    walkable_mask=None,
 ):
     mode = (overlay_mode or 'spatial').lower()
     if mode == 'depth':
@@ -354,7 +371,7 @@ def draw_spatial_overlay(
             frame, spatial, depth_map, audio_status=audio_status, fps=fps, with_banners=True
         )
     if mode == 'split':
-        left = _render_spatial_panel(frame, spatial, audio_status=audio_status, fps=fps)
+        left = _render_spatial_panel(frame, spatial, audio_status=audio_status, fps=fps, walkable_mask=walkable_mask)
         right = _render_depth_panel(frame, spatial, depth_map, with_banners=False)
         return np.hstack([left, right])
     if mode == 'minimal':
@@ -385,4 +402,4 @@ def draw_spatial_overlay(
                 cv2.FONT_HERSHEY_SIMPLEX, 0.48, (79, 209, 197), 1, cv2.LINE_AA
             )
         return vis
-    return _render_spatial_panel(frame, spatial, audio_status=audio_status, fps=fps)
+    return _render_spatial_panel(frame, spatial, audio_status=audio_status, fps=fps, walkable_mask=walkable_mask)

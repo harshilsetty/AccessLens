@@ -13,6 +13,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Metric Distance in Spatial Risk, Overlays & Speech**: `SpatialIntelligence.analyze(..., depth_is_metric=True)` computes `distance_m` per obstacle, `viz.py` displays `1.4m` labels and inverted Inferno metric heatmaps, `AudioGuidance` announces approximate metres, and `dashboard.py` adds a **Depth engine** selector.
 - **GPU Training, Evaluation & ONNX Export Pipelines**: Added `scripts/train_detector.py` (FP16 AMP, AdamW + cosine LR, `--resume`), `scripts/evaluate_detector.py` (Precision, Recall, F1, mAP@50, mAP@50-95, FP16 speed), and `scripts/export_detector.py` (ONNX / TensorRT FP16 export).
 - **Fine-Tuned Indoor Obstacle Model Integration**: Fine-tuned `YOLO11s` on `HomeObjects-3K` (`74.0%` Precision, `66.8%` Recall, `72.8%` mAP@50, `51.8%` mAP@50-95, `57.8 FPS` at `640px` on RTX 3050), exported to ONNX FP16 (`18.11 MB`), and added one-click model profile selection in `dashboard.py`.
+- **ByteTrack Two-Stage MOT (`src/tracker.py`)**: Added high-confidence + low-confidence two-stage Hungarian IoU association to recover occluded tracks without spawning false tracks from low-confidence noise.
+- **Walkable-Floor & Drop-Off Segmentation (`src/segmentation.py`, `src/spatial.py`, `src/viz.py`)**: Real-time ground-plane depth-gradient + appearance floor segmentation fused into corridor scores, emerald floor HUD tinting, and sudden step/drop-off caution banners.
+- **3D Binaural Stereo Audio (`src/spatial_audio.py`, `mobile.html`)**: Directional LEFT/CENTRE/RIGHT stereo chime synthesis (`winsound`) and Web Audio API `StereoPannerNode` panning for headphone guidance.
+- **Field-Safety Robustness Harness (`scripts/stress_test_robustness.py`)**: Automated low-light, motion-blur, and glare stress testing.
 
 ---
 

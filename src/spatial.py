@@ -132,6 +132,7 @@ class SpatialIntelligence:
         tracks=None,
         depth_version=None,
         depth_is_metric=False,
+        walkable_info=None,
     ):
         with self._lock:
             cfg = self.config
@@ -374,10 +375,19 @@ class SpatialIntelligence:
             local_left = max(0, left - corridor_left)
             local_right = min(occupancy.shape[1], right - corridor_left)
             zone_occupancy = occupancy[:, local_left:local_right]
-            corridor_scores[zone] = (
+            obstacle_clear = (
                 float(np.clip(1.0 - zone_occupancy.mean(), 0.0, 1.0))
                 if zone_occupancy.size else 0.0
             )
+            if (
+                isinstance(walkable_info, dict)
+                and walkable_info.get('overall_coverage', 0.0) >= 0.05
+                and zone in (walkable_info.get('zone_walkable') or {})
+            ):
+                floor_score = float(np.clip(walkable_info['zone_walkable'][zone], 0.0, 1.0))
+                corridor_scores[zone] = float(np.clip(0.70 * obstacle_clear + 0.30 * floor_score, 0.0, 1.0))
+            else:
+                corridor_scores[zone] = obstacle_clear
 
         # Deterministic tie preference preserves the forward/centre direction.
         preferred = max(
@@ -417,4 +427,7 @@ class SpatialIntelligence:
             'preferred_direction': preferred,
             'direction_explanation': explanation,
             'objects': objects,
+            'walkable_coverage': (walkable_info.get('zone_walkable') if isinstance(walkable_info, dict) else None),
+            'dropoff_warning': bool(walkable_info.get('dropoff_warning', False)) if isinstance(walkable_info, dict) else False,
+            'dropoff_score': float(walkable_info.get('dropoff_score', 0.0)) if isinstance(walkable_info, dict) else 0.0,
         }
