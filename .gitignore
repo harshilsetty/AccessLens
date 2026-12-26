@@ -21,5 +21,9 @@ logs/
 outputs/
 output/
 runs/
+datasets/
+models/*.pt
+models/*.onnx
+models/*.engine
 Submission Docs/
 ~$*.docx

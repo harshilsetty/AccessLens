@@ -632,8 +632,9 @@ def _render_insights_panel(runtime, initial_snapshot):
                     'Zone': obj.get('zone', '—'),
                     'Risk': obj.get('risk_level', '—'),
                     'Depth': (
-                        obj.get('relative_proximity', '').replace('_IN_FRAME', '').title()
-                        or 'N/A'
+                        f"{obj['distance_m']:.2f} m"
+                        if obj.get('distance_m') is not None else
+                        (obj.get('relative_proximity', '').replace('_IN_FRAME', '').title() or 'N/A')
                     ),
                     'Motion': 'Approaching' if obj.get('approaching') else 'Steady',
                 }
@@ -901,14 +902,37 @@ def main():
                 st.image(_make_qr_png(mobile_url), width=150, caption='Scan on phone (same Wi-Fi)')
 
         with st.expander('Advanced pipeline', expanded=False):
-            model_weights = st.text_input('YOLO weights', value=_APP_CONFIG.pipeline.yolo_weights)
+            finetuned_path = PROJECT_ROOT / 'models' / 'accesslens_homeobjects_best.pt'
+            model_options = ['General COCO (yolov8n.pt)']
+            if finetuned_path.is_file():
+                model_options.insert(0, 'Fine-Tuned Indoor Obstacles (YOLO11s · HomeObjects-3K)')
+            model_options.append('Custom weights path')
+            model_profile = st.selectbox('Detector model', tuple(model_options), index=0)
+            if model_profile == 'Fine-Tuned Indoor Obstacles (YOLO11s · HomeObjects-3K)':
+                model_weights = str(finetuned_path)
+                default_imgsz = 640
+            elif model_profile == 'General COCO (yolov8n.pt)':
+                model_weights = _APP_CONFIG.pipeline.yolo_weights
+                default_imgsz = _APP_CONFIG.pipeline.imgsz
+            else:
+                model_weights = st.text_input('YOLO weights', value=_APP_CONFIG.pipeline.yolo_weights)
+                default_imgsz = _APP_CONFIG.pipeline.imgsz
             inference_size = st.select_slider(
                 'Inference size',
                 options=(320, 416, 512, 640),
-                value=_APP_CONFIG.pipeline.imgsz,
+                value=default_imgsz,
             )
             device_choice = st.selectbox('Compute device', ('auto', 'cuda:0', 'cpu'), index=0)
             precision_choice = st.selectbox('Precision', ('fp16', 'fp32'), index=0)
+            depth_engine_label = st.selectbox(
+                'Depth engine',
+                ('MiDaS Small v2.1 (Relative · Fastest)', 'Depth Anything V2 Metric-Indoor (Metres)'),
+                index=0,
+            )
+            depth_backend = (
+                'depth_anything_v2_metric'
+                if 'Depth Anything' in depth_engine_label else 'midas_small'
+            )
             process_every = st.number_input(
                 'Analyze every Nth frame',
                 min_value=1,
@@ -998,6 +1022,7 @@ def main():
                     conf=float(detection_conf),
                     device=device_choice,
                     precision=precision_choice,
+                    depth_backend=depth_backend,
                     allowed_classes=CLASS_PRESETS.get(class_preset),
                     overlay_mode=overlay_choice.lower(),
                     spatial_config=spatial_cfg,

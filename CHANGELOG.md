@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [2.1.0] — 2026-12-26
+
+### Added
+- **Metric Depth Backend (`Depth Anything V2 Metric-Indoor Small`)**: Added `backend='depth_anything_v2_metric'` in `src/depth.py` (`depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf`, CUDA FP16) producing calibrated indoor distances in metres (`68.32 ms` on RTX 3050 6GB async worker).
+- **Metric Distance in Spatial Risk, Overlays & Speech**: `SpatialIntelligence.analyze(..., depth_is_metric=True)` computes `distance_m` per obstacle, `viz.py` displays `1.4m` labels and inverted Inferno metric heatmaps, `AudioGuidance` announces approximate metres, and `dashboard.py` adds a **Depth engine** selector.
+- **GPU Training, Evaluation & ONNX Export Pipelines**: Added `scripts/train_detector.py` (FP16 AMP, AdamW + cosine LR, `--resume`), `scripts/evaluate_detector.py` (Precision, Recall, F1, mAP@50, mAP@50-95, FP16 speed), and `scripts/export_detector.py` (ONNX / TensorRT FP16 export).
+- **Fine-Tuned Indoor Obstacle Model Integration**: Fine-tuned `YOLO11s` on `HomeObjects-3K` (`74.0%` Precision, `66.8%` Recall, `72.8%` mAP@50, `51.8%` mAP@50-95, `57.8 FPS` at `640px` on RTX 3050), exported to ONNX FP16 (`18.11 MB`), and added one-click model profile selection in `dashboard.py`.
+
+---
+
 ## [2.0.0] — 2026-12-16
 
 ### Added

@@ -80,6 +80,7 @@ class DashboardRuntime:
         conf=0.20,
         device='auto',
         precision='fp16',
+        depth_backend='midas_small',
         allowed_classes=None,
         overlay_mode='spatial',
         spatial_config=None,
@@ -124,6 +125,7 @@ class DashboardRuntime:
         self.conf = float(conf)
         self.device = str(device or 'auto')
         self.precision = str(precision or 'fp16').lower()
+        self.depth_backend = str(depth_backend or 'midas_small').lower()
         self.allowed_classes = allowed_classes
         self.overlay_mode = mode
         self.spatial_config = spatial_config or SpatialConfig()
@@ -354,13 +356,15 @@ class DashboardRuntime:
             if self._depth_factory is None:
                 if self.use_model_cache:
                     depth_estimator = default_model_cache.get_depth_estimator(
-                        device=None if self.device == 'auto' else self.device
+                        device=None if self.device == 'auto' else self.device,
+                        backend=self.depth_backend,
                     )
                 else:
                     from depth import DepthEstimator
 
                     depth_estimator = DepthEstimator(
-                        device=None if self.device == 'auto' else self.device
+                        device=None if self.device == 'auto' else self.device,
+                        backend=self.depth_backend,
                     )
             else:
                 depth_estimator = _call_factory(self._depth_factory)
@@ -520,9 +524,14 @@ class DashboardRuntime:
                     'depth_version' in analyze_sig.parameters
                     or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in analyze_sig.parameters.values())
                 )
+                spatial_supports_metric = (
+                    'depth_is_metric' in analyze_sig.parameters
+                    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in analyze_sig.parameters.values())
+                )
             except (TypeError, ValueError):
                 spatial_supports_tracks = False
                 spatial_supports_depth_ver = False
+                spatial_supports_metric = False
 
             last_grab_seq = 0
             consecutive_drops = 0
@@ -628,6 +637,8 @@ class DashboardRuntime:
                         spatial_kwargs['tracks'] = tracks
                     if spatial_supports_depth_ver:
                         spatial_kwargs['depth_version'] = depth_version
+                    if spatial_supports_metric:
+                        spatial_kwargs['depth_is_metric'] = bool(getattr(depth_estimator, 'is_metric', False))
                     last_scene = spatial_engine.analyze(
                         frame.shape,
                         detections,

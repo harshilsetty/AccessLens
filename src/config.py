@@ -29,8 +29,9 @@ CLASS_PRESETS = {
     'All Obstacles': None,
     'Navigation Priority': (
         'person', 'bicycle', 'car', 'motorcycle', 'bus', 'truck',
-        'dog', 'chair', 'couch', 'dining table', 'bench',
-        'potted plant', 'suitcase', 'backpack', 'fire hydrant', 'stop sign',
+        'dog', 'chair', 'couch', 'sofa', 'bed', 'table', 'dining table',
+        'wardrobe', 'door', 'lamp', 'bench', 'potted plant',
+        'suitcase', 'backpack', 'fire hydrant', 'stop sign',
     ),
     'People & Vehicles': (
         'person', 'bicycle', 'car', 'motorcycle', 'bus', 'truck',

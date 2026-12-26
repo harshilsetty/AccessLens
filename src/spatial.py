@@ -131,6 +131,7 @@ class SpatialIntelligence:
         class_names=None,
         tracks=None,
         depth_version=None,
+        depth_is_metric=False,
     ):
         with self._lock:
             cfg = self.config
@@ -201,6 +202,7 @@ class SpatialIntelligence:
                 x1, x2, width
             )
             depth_median = None
+            distance_m = None
             proximity = None
             depth_coverage = 0.0
             if valid_depth is not None:
@@ -214,16 +216,20 @@ class SpatialIntelligence:
                 )
                 if object_valid.any():
                     depth_median = float(np.median(object_depth[object_valid]))
-                    depth_left = np.searchsorted(
-                        depth_values, depth_median, side='left'
-                    )
-                    depth_right = np.searchsorted(
-                        depth_values, depth_median, side='right'
-                    )
-                    proximity = float(
-                        (depth_left + (depth_right - depth_left) / 2.0)
-                        / depth_values.size
-                    )
+                    if depth_is_metric:
+                        distance_m = round(max(0.05, depth_median), 2)
+                        proximity = float(np.clip(1.0 - (distance_m / 6.0), 0.0, 1.0))
+                    else:
+                        depth_left = np.searchsorted(
+                            depth_values, depth_median, side='left'
+                        )
+                        depth_right = np.searchsorted(
+                            depth_values, depth_median, side='right'
+                        )
+                        proximity = float(
+                            (depth_left + (depth_right - depth_left) / 2.0)
+                            / depth_values.size
+                        )
 
             box_area = (x2 - x1) * (y2 - y1)
             normalized_area = min(1.0, box_area / max(1.0, height * width * 0.15))
@@ -305,7 +311,14 @@ class SpatialIntelligence:
                 risk_level = 'HIGH'
 
             relative_proximity = None
-            if proximity is not None:
+            if distance_m is not None:
+                if distance_m <= 1.5:
+                    relative_proximity = 'NEARER_IN_FRAME'
+                elif distance_m >= 4.0:
+                    relative_proximity = 'FARTHER_IN_FRAME'
+                else:
+                    relative_proximity = 'MID_RANGE_IN_FRAME'
+            elif proximity is not None:
                 if proximity >= 0.8:
                     relative_proximity = 'NEARER_IN_FRAME'
                 elif proximity <= 0.2:
@@ -325,6 +338,7 @@ class SpatialIntelligence:
                 'class_name': str(label),
                 'confidence': confidence,
                 'relative_depth': depth_median,
+                'distance_m': distance_m,
                 'relative_proximity_score': proximity,
                 'relative_proximity': relative_proximity,
                 'depth_valid_fraction': depth_coverage,
@@ -389,7 +403,10 @@ class SpatialIntelligence:
 
         return {
             'depth_status': depth_status,
-            'depth_convention': 'relative_inverse_depth_higher_is_closer',
+            'depth_convention': (
+                'metric_depth_meters_smaller_is_closer'
+                if depth_is_metric else 'relative_inverse_depth_higher_is_closer'
+            ),
             'corridor_roi': [
                 corridor_left,
                 corridor_top,

@@ -217,3 +217,40 @@ def test_src_utils_import_not_shadowed_by_foreign_utils(tmp_path, monkeypatch):
     reloaded_top = importlib.reload(top_spatial)
     assert callable(reloaded_top.iou)
 
+
+def test_metric_depth_spatial_and_audio_distance_reporting():
+    from audio_guidance import AudioGuidance
+    from depth import colorize_depth
+
+    depth_m = np.full((100, 300), 4.5, dtype=np.float32)
+    depth_m[30:90, 110:190] = 1.25  # 1.25 metres away in centre corridor
+    scene = SpatialIntelligence().analyze(
+        (100, 300, 3),
+        [{'bbox': [110, 30, 190, 90], 'confidence': 0.95, 'class_id': 2, 'class_name': 'chair'}],
+        depth_m,
+        depth_is_metric=True,
+    )
+    assert scene['depth_convention'] == 'metric_depth_meters_smaller_is_closer'
+    obj = scene['objects'][0]
+    assert obj['distance_m'] == 1.25
+    assert obj['relative_proximity'] == 'NEARER_IN_FRAME'
+    assert obj['risk_level'] == 'HIGH'
+
+    colored = colorize_depth(depth_m, is_metric=True)
+    assert colored.shape == (100, 300, 3)
+
+    spoken = []
+
+    class DummySpeaker:
+        def speak(self, text, **_kw):
+            spoken.append(text)
+            return True
+
+        def status(self):
+            return {'state': 'ready', 'last_spoken': spoken[-1] if spoken else None, 'queued': 0, 'error': None}
+
+    alert = AudioGuidance(DummySpeaker()).submit(scene)
+    assert alert is not None
+    assert '1.2 metres away' in alert['message'] or '1.3 metres away' in alert['message']
+
+

@@ -146,10 +146,13 @@ class AudioGuidance:
             'RIGHT': 'on your right',
         }[zone]
         proximity = obstacle.get('relative_proximity')
-        proximity_phrase = (
-            ' It appears relatively nearer.'
-            if proximity == 'NEARER_IN_FRAME' else ''
-        )
+        distance_m = obstacle.get('distance_m')
+        if isinstance(distance_m, (int, float)) and math.isfinite(distance_m) and distance_m > 0:
+            proximity_phrase = f' About {distance_m:.1f} metres away.'
+        elif proximity == 'NEARER_IN_FRAME':
+            proximity_phrase = ' It appears relatively nearer.'
+        else:
+            proximity_phrase = ''
         message = None
         if category == 'HIGH':
             message = (

@@ -1,0 +1,63 @@
+{
+  "weights": "models\\accesslens_homeobjects_best.pt",
+  "data": "HomeObjects-3K.yaml",
+  "imgsz": 640,
+  "device": "cuda:0",
+  "precision": 0.7397,
+  "recall": 0.6681,
+  "f1": 0.7021,
+  "mAP50": 0.7281,
+  "mAP50_95": 0.5175,
+  "mean_inference_ms": 17.31,
+  "throughput_fps": 57.8,
+  "per_class": {
+    "bed": {
+      "mAP50": 0.7489,
+      "mAP50_95": 0.5317
+    },
+    "sofa": {
+      "mAP50": 0.8909,
+      "mAP50_95": 0.6601
+    },
+    "chair": {
+      "mAP50": 0.8206,
+      "mAP50_95": 0.5973
+    },
+    "table": {
+      "mAP50": 0.8549,
+      "mAP50_95": 0.6243
+    },
+    "lamp": {
+      "mAP50": 0.6827,
+      "mAP50_95": 0.4569
+    },
+    "tv": {
+      "mAP50": 0.7982,
+      "mAP50_95": 0.6415
+    },
+    "laptop": {
+      "mAP50": 0.4123,
+      "mAP50_95": 0.2698
+    },
+    "wardrobe": {
+      "mAP50": 0.6266,
+      "mAP50_95": 0.4342
+    },
+    "window": {
+      "mAP50": 0.7594,
+      "mAP50_95": 0.5019
+    },
+    "door": {
+      "mAP50": 0.4793,
+      "mAP50_95": 0.327
+    },
+    "potted plant": {
+      "mAP50": 0.7802,
+      "mAP50_95": 0.4481
+    },
+    "photo frame": {
+      "mAP50": 0.8826,
+      "mAP50_95": 0.7168
+    }
+  }
+}

@@ -130,11 +130,16 @@ def _draw_boxes(vis, objects, width, compact=False):
         track_id = obj.get('track_id')
         id_prefix = f'#{track_id} ' if track_id is not None else ''
         approach_tag = ' [APPROACHING]' if obj.get('approaching') else ''
+        dist_m = obj.get('distance_m')
         if compact:
-            label = f"{id_prefix}{obj['class_name']} {obj['risk_level']}{approach_tag}"
+            dist_suffix = f' {dist_m:.1f}m' if dist_m is not None else ''
+            label = f"{id_prefix}{obj['class_name']}{dist_suffix} {obj['risk_level']}{approach_tag}"
         else:
             proximity = obj.get('relative_proximity')
-            proximity_label = proximity.replace('_IN_FRAME', '') if proximity else 'DEPTH N/A'
+            if dist_m is not None:
+                proximity_label = f'{dist_m:.1f}m'
+            else:
+                proximity_label = proximity.replace('_IN_FRAME', '') if proximity else 'DEPTH N/A'
             label = (
                 f"{id_prefix}{obj['class_name']} {obj['confidence']:.2f} "
                 f"{obj['risk_level']} {obj['zone']} {proximity_label}{approach_tag}"
@@ -233,7 +238,9 @@ def _draw_banners(vis, spatial, audio_status=None, fps=None):
             )
 
     depth_status = spatial['depth_status'].upper()
-    footer_text = f'EXPERIMENTAL - NOT A SAFETY AID | DEPTH {depth_status} RELATIVE'
+    is_metric = spatial.get('depth_convention') == 'metric_depth_meters_smaller_is_closer'
+    depth_mode_label = 'METRIC (M)' if is_metric else 'RELATIVE'
+    footer_text = f'EXPERIMENTAL - NOT A SAFETY AID | DEPTH {depth_status} {depth_mode_label}'
     footer_top = max(0, height - 27)
     footer_scale = 0.38
     footer_width = cv2.getTextSize(
@@ -305,14 +312,15 @@ def _render_spatial_panel(frame, spatial, audio_status=None, fps=None):
 
 def _render_depth_panel(frame, spatial, depth_map, audio_status=None, fps=None, with_banners=True):
     height, width = frame.shape[:2]
-    colored = colorize_depth(depth_map)
+    is_metric = spatial.get('depth_convention') == 'metric_depth_meters_smaller_is_closer'
+    colored = colorize_depth(depth_map, is_metric=is_metric)
     if colored is None or colored.shape[:2] != (height, width):
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         vis = cv2.cvtColor((gray * 0.45).astype(np.uint8), cv2.COLOR_GRAY2BGR)
         depth_label = 'DEPTH N/A (INITIALIZING)'
     else:
         vis = colored
-        depth_label = 'RELATIVE DEPTH (INFERNO)'
+        depth_label = 'METRIC DEPTH (METRES)' if is_metric else 'RELATIVE DEPTH (INFERNO)'
 
     _draw_boxes(vis, spatial['objects'], width, compact=True)
     if with_banners:

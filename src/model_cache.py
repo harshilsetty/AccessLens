@@ -62,8 +62,8 @@ class ModelCache:
             self._detectors[key] = detector
             return detector
 
-    def get_depth_estimator(self, device=None):
-        key = (str(device or 'auto'),)
+    def get_depth_estimator(self, device=None, backend='midas_small'):
+        key = (str(device or 'auto'), str(backend or 'midas_small').lower())
         with self._lock:
             estimator = self._depths.get(key)
             if estimator is not None:
@@ -71,8 +71,12 @@ class ModelCache:
                 return estimator
 
             self._misses += 1
-            logger.info('Loading MiDaS depth estimator for cache key %s', key)
-            estimator = self._depth_factory(device=device if device not in (None, 'auto') else None)
+            logger.info('Loading depth estimator for cache key %s', key)
+            dev_arg = device if device not in (None, 'auto') else None
+            if self._depth_factory is DepthEstimator:
+                estimator = self._depth_factory(device=dev_arg, backend=key[1])
+            else:
+                estimator = self._depth_factory(device=dev_arg)
             if hasattr(estimator, 'warmup'):
                 estimator.warmup()
             self._depths[key] = estimator
