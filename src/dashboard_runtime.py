@@ -74,6 +74,7 @@ class DashboardRuntime:
         audio_enabled=True,
         audio_volume=100,
         audio_rate=0,
+        audio_style='classic',
         source_is_temporary=False,
         detector_factory=None,
         tracker_factory=None,
@@ -120,6 +121,7 @@ class DashboardRuntime:
         self.audio_enabled = bool(audio_enabled)
         self.audio_volume = int(audio_volume)
         self.audio_rate = int(audio_rate)
+        self.audio_style = str(audio_style or 'classic').lower()
         self.source_is_temporary = bool(source_is_temporary)
         self._detector_factory = detector_factory
         self._tracker_factory = tracker_factory
@@ -398,6 +400,7 @@ class DashboardRuntime:
                     enabled=self.audio_enabled,
                     volume=self.audio_volume,
                     rate=self.audio_rate,
+                    style=self.audio_style,
                 ),
             )
             self._audio_guidance = audio_guidance
@@ -942,7 +945,7 @@ class DashboardRuntime:
             self._events.appendleft(event)
         self._recorder.write_event(event)
 
-    def set_audio_controls(self, enabled=None, volume=None, rate=None):
+    def set_audio_controls(self, enabled=None, volume=None, rate=None, style=None):
         with self._lock:
             if enabled is not None:
                 self.audio_enabled = bool(enabled)
@@ -950,15 +953,19 @@ class DashboardRuntime:
                 self.audio_volume = int(volume)
             if rate is not None:
                 self.audio_rate = int(rate)
+            if style is not None:
+                self.audio_style = str(style).lower()
             guidance = self._audio_guidance
             audio_enabled = self.audio_enabled
             audio_volume = self.audio_volume
             audio_rate = self.audio_rate
+            audio_style = self.audio_style
         if guidance is not None:
             status = guidance.update_controls(
                 enabled=audio_enabled,
                 volume=audio_volume,
                 rate=audio_rate,
+                style=audio_style,
             )
         else:
             status = {

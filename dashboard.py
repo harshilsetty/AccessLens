@@ -363,6 +363,7 @@ def _init_state():
         'audio_enabled': _APP_CONFIG.audio.enabled,
         'audio_volume': _APP_CONFIG.audio.volume,
         'audio_rate': _APP_CONFIG.audio.rate,
+        'audio_style': 'Natural Guide (Concise)',
         'overlay_mode': _APP_CONFIG.pipeline.overlay_mode.title(),
         'detection_conf': _APP_CONFIG.pipeline.conf,
         'risk_preset': 'Balanced',
@@ -877,6 +878,13 @@ def main():
 
         st.markdown('#### Audio')
         audio_enabled = st.toggle('Speech alerts', key='audio_enabled')
+        audio_style_label = st.selectbox(
+            'Voice style',
+            ('Natural Guide (Concise)', 'Classic Safety'),
+            key='audio_style',
+            disabled=not audio_enabled,
+        )
+        audio_style_code = 'natural' if 'Natural' in audio_style_label else 'classic'
         binaural_cues = st.toggle('3D binaural stereo cues', key='binaural_cues', disabled=not audio_enabled)
         floor_seg = st.toggle('Walkable floor & drop-off HUD', key='floor_seg')
         audio_volume = st.slider(
@@ -1022,6 +1030,7 @@ def main():
                     audio_enabled=bool(audio_enabled),
                     audio_volume=int(audio_volume),
                     audio_rate=int(audio_rate),
+                    audio_style=audio_style_code,
                     source_is_temporary=temporary_source,
                     conf=float(detection_conf),
                     device=device_choice,
@@ -1081,11 +1090,13 @@ def main():
             current_controls.get('enabled') != bool(audio_enabled)
             or runtime.audio_volume != int(audio_volume)
             or runtime.audio_rate != int(audio_rate)
+            or getattr(runtime, 'audio_style', 'classic') != audio_style_code
         ):
             runtime.set_audio_controls(
                 enabled=bool(audio_enabled),
                 volume=int(audio_volume),
                 rate=int(audio_rate),
+                style=audio_style_code,
             )
         if current_snap.get('overlay_mode') != overlay_choice.lower():
             runtime.set_overlay_mode(overlay_choice.lower())

@@ -310,4 +310,61 @@ def test_binaural_stereo_panning_left_and_right():
     assert len(played) == 1 and played[0][1]['zone'] == 'LEFT'
 
 
+def test_natural_voice_mode_is_human_concise_and_non_repetitive():
+    from audio_guidance import AudioConfig, AudioGuidance
+
+    spoken = []
+
+    class DummySpeaker:
+        def speak(self, text, **_kw):
+            spoken.append(text)
+            return True
+
+        def status(self):
+            return {'state': 'ready', 'last_spoken': spoken[-1] if spoken else None, 'queued': 0, 'error': None}
+
+    guidance = AudioGuidance(DummySpeaker(), AudioConfig(style='natural'))
+
+    # 1. LOW-risk background objects stay silent (no clutter)
+    low_scene = {
+        'preferred_direction': 'CENTRE',
+        'corridor_scores': {'LEFT': 0.9, 'CENTRE': 0.95, 'RIGHT': 0.85},
+        'objects': [{'class_name': 'lamp', 'zone': 'RIGHT', 'risk_level': 'LOW', 'risk_score': 0.2, 'confidence': 0.9}],
+    }
+    assert guidance.submit(low_scene, now=0.0) is None
+
+    # 2. HIGH-risk named obstacle with clear side gives concise human instruction
+    high_scene = {
+        'preferred_direction': 'LEFT',
+        'corridor_scores': {'LEFT': 0.92, 'CENTRE': 0.25, 'RIGHT': 0.40},
+        'objects': [{
+            'class_name': 'chair', 'zone': 'CENTRE', 'risk_level': 'HIGH',
+            'risk_score': 0.85, 'confidence': 0.95, 'distance_m': 1.2,
+        }],
+    }
+    a1 = guidance.submit(high_scene, now=1.0)
+    assert a1 is not None
+    assert a1['message'] == 'Chair close ahead, 1.2 metres, step left.'
+
+    # 3. Same static scene stays quiet for 12s (no nagging every 1.5s)
+    assert guidance.submit(high_scene, now=5.0) is None
+    assert guidance.submit(high_scene, now=10.0) is None
+
+    # 4. Path clears -> announces "All clear ahead." once, then stays silent
+    clear_scene = {
+        'preferred_direction': 'CENTRE',
+        'corridor_scores': {'LEFT': 0.95, 'CENTRE': 0.98, 'RIGHT': 0.95},
+        'objects': [],
+    }
+    a_clear = guidance.submit(clear_scene, now=14.0)
+    assert a_clear is not None and a_clear['message'] == 'All clear ahead.'
+    assert guidance.submit(clear_scene, now=20.0) is None
+
+    # 5. Drop-off hazard immediately speaks human warning
+    dropoff_scene = {**clear_scene, 'dropoff_warning': True}
+    a_drop = guidance.submit(dropoff_scene, now=21.0)
+    assert a_drop is not None and 'drop-off ahead' in a_drop['message'].lower()
+
+
+
 

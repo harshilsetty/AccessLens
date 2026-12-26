@@ -12,19 +12,27 @@ PRIORITY = {
 }
 
 
+VALID_AUDIO_STYLES = ('classic', 'natural')
+
+
 @dataclass(frozen=True)
 class AudioConfig:
     enabled: bool = True
     volume: int = 100
     rate: int = 0
+    style: str = 'classic'
     direction_min_score: float = 0.65
     direction_min_margin: float = 0.12
     low_cooldown: float = 12.0
     medium_cooldown: float = 5.0
     high_cooldown: float = 1.5
     no_path_cooldown: float = 2.0
+    natural_repeat_cooldown: float = 12.0
+    natural_min_gap: float = 2.5
 
     def __post_init__(self):
+        if str(self.style).lower() not in VALID_AUDIO_STYLES:
+            raise ValueError(f'style must be one of {VALID_AUDIO_STYLES}')
         if not 0 <= self.volume <= 100:
             raise ValueError('volume must be between 0 and 100')
         if not -10 <= self.rate <= 10:
@@ -38,6 +46,8 @@ class AudioConfig:
             self.medium_cooldown,
             self.high_cooldown,
             self.no_path_cooldown,
+            self.natural_repeat_cooldown,
+            self.natural_min_gap,
         ) < 0:
             raise ValueError('cooldown durations cannot be negative')
 
@@ -57,12 +67,14 @@ class AudioGuidance:
         self._last_message = None
         self._last_priority_label = None
         self._last_error = None
+        self._last_distance_m = None
+        self._was_obstructed = False
 
     def set_enabled(self, enabled):
         self.update_controls(enabled=enabled)
         return self.status()
 
-    def update_controls(self, enabled=None, volume=None, rate=None):
+    def update_controls(self, enabled=None, volume=None, rate=None, style=None):
         with self._lock:
             was_muted = not self._enabled or self.config.volume == 0
             updates = {}
@@ -70,6 +82,8 @@ class AudioGuidance:
                 updates['volume'] = int(volume)
             if rate is not None:
                 updates['rate'] = int(rate)
+            if style is not None:
+                updates['style'] = str(style).lower()
             if updates:
                 self.config = replace(self.config, **updates)
             if enabled is not None:
@@ -82,6 +96,110 @@ class AudioGuidance:
         ):
             self.speaker.set_muted(is_muted)
         return self.status()
+
+    def _select_natural_alert(self, scene, score_values, direction, valid_objects):
+        # Drop-off / step hazard takes immediate human priority
+        if scene.get('dropoff_warning'):
+            return {
+                'category': 'NO_CLEAR_PATH',
+                'priority': PRIORITY['NO_CLEAR_PATH'],
+                'urgency': 1.0,
+                'message': 'Watch your step, drop-off ahead.',
+                'signature': ('DROPOFF',),
+                'distance_m': None,
+                'approaching': True,
+            }
+
+        if direction == 'NO_CLEAR_PATH':
+            return {
+                'category': 'NO_CLEAR_PATH',
+                'priority': PRIORITY['NO_CLEAR_PATH'],
+                'urgency': 1.0,
+                'message': 'Blocked ahead, pause.',
+                'signature': ('NO_CLEAR_PATH',),
+                'distance_m': None,
+                'approaching': False,
+            }
+
+        # Ignore LOW-risk background clutter in natural mode
+        relevant = [o for o in valid_objects if o.get('risk_level') in ('MEDIUM', 'HIGH')]
+        if not relevant:
+            if self._was_obstructed:
+                return {
+                    'category': 'LOW',
+                    'priority': PRIORITY['LOW'],
+                    'urgency': 0.2,
+                    'message': 'All clear ahead.',
+                    'signature': ('CLEAR',),
+                    'distance_m': None,
+                    'approaching': False,
+                    'is_clear_cue': True,
+                }
+            return None
+
+        def rank(obj):
+            try:
+                risk_score = float(obj.get('risk_score', 0))
+                confidence = float(obj.get('confidence', 0))
+            except (TypeError, ValueError):
+                risk_score, confidence = 0.0, 0.0
+            approaching_bonus = 0.15 if obj.get('approaching') else 0.0
+            return risk_score + approaching_bonus, confidence
+
+        obstacle = max(relevant, key=rank)
+        category = obstacle['risk_level']
+        zone = obstacle['zone']
+        raw_name = str(obstacle.get('class_name') or 'obstacle').replace('_', ' ').strip()
+        if raw_name.isdigit() or not raw_name:
+            raw_name = 'obstacle'
+        name_cap = raw_name[0].upper() + raw_name[1:]
+
+        loc = {'LEFT': 'on your left', 'CENTRE': 'ahead', 'RIGHT': 'on your right'}[zone]
+        dist_m = obstacle.get('distance_m')
+        has_dist = isinstance(dist_m, (int, float)) and math.isfinite(dist_m) and dist_m > 0
+        dist_tag = f', {dist_m:.1f} metres' if has_dist else ''
+        approaching = bool(obstacle.get('approaching'))
+
+        preferred_score = score_values[direction]
+        other_scores = [v for z, v in score_values.items() if z != direction]
+        margin = preferred_score - max(other_scores)
+        has_clear_side = (
+            direction in ('LEFT', 'RIGHT')
+            and direction != zone
+            and preferred_score >= self.config.direction_min_score
+            and margin >= self.config.direction_min_margin
+        )
+        side_word = {'LEFT': 'left', 'RIGHT': 'right'}.get(direction, '')
+
+        if category == 'HIGH':
+            if approaching:
+                message = f'Watch out, {raw_name} approaching {loc}{dist_tag}.'
+            elif has_clear_side and zone == 'CENTRE':
+                message = f'{name_cap} close ahead{dist_tag}, step {side_word}.'
+            else:
+                message = f'Stop, {raw_name} close {loc}{dist_tag}.'
+        else:
+            if approaching:
+                message = f'{name_cap} moving toward you {loc}.'
+            elif has_clear_side and zone == 'CENTRE':
+                message = f'{name_cap} ahead{dist_tag}, clearer to your {side_word}.'
+            else:
+                message = f'{name_cap} {loc}{dist_tag}.'
+
+        try:
+            normalized_risk = max(0.0, min(1.0, float(obstacle.get('risk_score', 0.0))))
+        except (TypeError, ValueError):
+            normalized_risk = 0.5
+
+        return {
+            'category': category,
+            'priority': PRIORITY[category],
+            'urgency': normalized_risk,
+            'message': message,
+            'signature': (category, raw_name.lower(), zone, direction if has_clear_side else None),
+            'distance_m': float(dist_m) if has_dist else None,
+            'approaching': approaching,
+        }
 
     def _select_alert(self, scene):
         if not isinstance(scene, dict):
@@ -102,15 +220,6 @@ class AudioGuidance:
         if any(not 0 <= value <= 1 for value in score_values.values()):
             return None
 
-        if direction == 'NO_CLEAR_PATH':
-            return {
-                'category': 'NO_CLEAR_PATH',
-                'priority': PRIORITY['NO_CLEAR_PATH'],
-                'urgency': 1.0,
-                'message': 'No clear path identified. Please stop and assess.',
-                'signature': ('NO_CLEAR_PATH',),
-            }
-
         valid_objects = []
         for item in objects:
             if not isinstance(item, dict):
@@ -126,6 +235,19 @@ class AudioGuidance:
                 continue
             if math.isfinite(risk_score):
                 valid_objects.append(item)
+
+        if str(self.config.style).lower() == 'natural':
+            return self._select_natural_alert(scene, score_values, direction, valid_objects)
+
+        if direction == 'NO_CLEAR_PATH':
+            return {
+                'category': 'NO_CLEAR_PATH',
+                'priority': PRIORITY['NO_CLEAR_PATH'],
+                'urgency': 1.0,
+                'message': 'No clear path identified. Please stop and assess.',
+                'signature': ('NO_CLEAR_PATH',),
+            }
+
         if not valid_objects:
             return None
 
@@ -216,31 +338,54 @@ class AudioGuidance:
                 float('inf') if self._last_submitted_at is None
                 else max(0.0, now - self._last_submitted_at)
             )
-            cooldown = {
-                'LOW': self.config.low_cooldown,
-                'MEDIUM': self.config.medium_cooldown,
-                'HIGH': self.config.high_cooldown,
-                'NO_CLEAR_PATH': self.config.no_path_cooldown,
-            }[alert['category']]
-            material_change = alert['signature'] != self._last_signature
-            priority_escalation = alert['priority'] > self._last_priority
-            urgent = alert['category'] in ('HIGH', 'NO_CLEAR_PATH')
-            changed_scene_refresh = (
-                material_change
-                and alert['priority'] >= self._last_priority
-                and elapsed >= min(cooldown, 1.0)
-            )
-            duplicate_within_cooldown = (
-                alert['message'] == self._last_message
-                and elapsed < cooldown
-            )
-            if duplicate_within_cooldown:
-                return None
-            if elapsed < cooldown and not (
-                material_change
-                and (priority_escalation or urgent or changed_scene_refresh)
-            ):
-                return None
+            if str(self.config.style).lower() == 'natural':
+                cooldown = {
+                    'LOW': self.config.natural_repeat_cooldown,
+                    'MEDIUM': max(self.config.medium_cooldown, 8.0),
+                    'HIGH': max(self.config.high_cooldown, 4.5),
+                    'NO_CLEAR_PATH': max(self.config.no_path_cooldown, 5.0),
+                }[alert['category']]
+                same_scene = alert['signature'] == self._last_signature
+                dist_now = alert.get('distance_m')
+                got_much_closer = (
+                    dist_now is not None
+                    and self._last_distance_m is not None
+                    and (self._last_distance_m - dist_now) >= 0.45
+                )
+                priority_escalation = alert['priority'] > self._last_priority
+                if same_scene and not got_much_closer and not alert.get('approaching'):
+                    if elapsed < self.config.natural_repeat_cooldown:
+                        return None
+                if elapsed < self.config.natural_min_gap and not priority_escalation:
+                    return None
+                if elapsed < cooldown and not (priority_escalation or got_much_closer):
+                    return None
+            else:
+                cooldown = {
+                    'LOW': self.config.low_cooldown,
+                    'MEDIUM': self.config.medium_cooldown,
+                    'HIGH': self.config.high_cooldown,
+                    'NO_CLEAR_PATH': self.config.no_path_cooldown,
+                }[alert['category']]
+                material_change = alert['signature'] != self._last_signature
+                priority_escalation = alert['priority'] > self._last_priority
+                urgent = alert['category'] in ('HIGH', 'NO_CLEAR_PATH')
+                changed_scene_refresh = (
+                    material_change
+                    and alert['priority'] >= self._last_priority
+                    and elapsed >= min(cooldown, 1.0)
+                )
+                duplicate_within_cooldown = (
+                    alert['message'] == self._last_message
+                    and elapsed < cooldown
+                )
+                if duplicate_within_cooldown:
+                    return None
+                if elapsed < cooldown and not (
+                    material_change
+                    and (priority_escalation or urgent or changed_scene_refresh)
+                ):
+                    return None
 
         try:
             accepted = self.speaker.speak(
@@ -268,6 +413,8 @@ class AudioGuidance:
             self._last_message = alert['message']
             self._last_priority_label = alert['category']
             self._last_error = error
+            self._last_distance_m = alert.get('distance_m')
+            self._was_obstructed = not alert.get('is_clear_cue', False) and alert['category'] in ('HIGH', 'NO_CLEAR_PATH')
 
     def status(self):
         with self._lock:

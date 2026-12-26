@@ -28,6 +28,7 @@ audio:
   enabled: true
   volume: 80
   rate: 0
+  style: natural
   low_cooldown: 12.0
   medium_cooldown: 5.0
   high_cooldown: 1.5
