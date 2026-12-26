@@ -38,6 +38,69 @@ CLASS_PRESETS = {
     ),
 }
 
+ENVIRONMENT_PROFILES = {
+    'Indoor Room': {
+        'yolo_weights': 'yolov8s.pt',
+        'fallback_weights': 'yolov8n.pt',
+        'imgsz': 384,
+        'conf': 0.25,
+        'depth_backend': 'depth_anything_v2_metric',
+        'skip_depth': 2,
+        'risk_preset': 'Balanced',
+        'class_preset': 'Navigation Priority',
+        'velocity_boost': True,
+        'semantic_weights': True,
+        'audio_cooldowns': {
+            'low_cooldown': 14.0,
+            'medium_cooldown': 6.0,
+            'high_cooldown': 2.0,
+            'no_path_cooldown': 2.5,
+            'natural_repeat_cooldown': 12.0,
+            'natural_min_gap': 2.5,
+        },
+    },
+    'Outdoor Street': {
+        'yolo_weights': 'yolov8s.pt',
+        'fallback_weights': 'yolov8n.pt',
+        'imgsz': 416,
+        'conf': 0.22,
+        'depth_backend': 'midas_small',
+        'skip_depth': 2,
+        'risk_preset': 'High Alert',
+        'class_preset': 'People & Vehicles',
+        'velocity_boost': True,
+        'semantic_weights': True,
+        'audio_cooldowns': {
+            'low_cooldown': 10.0,
+            'medium_cooldown': 4.0,
+            'high_cooldown': 1.2,
+            'no_path_cooldown': 1.5,
+            'natural_repeat_cooldown': 8.0,
+            'natural_min_gap': 1.8,
+        },
+    },
+    'Crowded Hallway': {
+        'yolo_weights': 'yolov8n.pt',
+        'fallback_weights': 'yolov8n.pt',
+        'imgsz': 320,
+        'conf': 0.28,
+        'depth_backend': 'midas_small',
+        'skip_depth': 3,
+        'risk_preset': 'Conservative',
+        'class_preset': 'Navigation Priority',
+        'velocity_boost': True,
+        'semantic_weights': True,
+        'audio_cooldowns': {
+            'low_cooldown': 16.0,
+            'medium_cooldown': 7.5,
+            'high_cooldown': 2.5,
+            'no_path_cooldown': 3.0,
+            'natural_repeat_cooldown': 14.0,
+            'natural_min_gap': 3.0,
+        },
+    },
+}
+
 
 @dataclass(frozen=True)
 class PipelineConfig:

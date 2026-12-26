@@ -280,6 +280,7 @@ class MJPEGStreamServer:
                     'streamUrl': '/stream.mjpg',
                     'snapshotUrl': '/snapshot.jpg',
                     'stateUrl': '/api/state',
+                    'controlUrl': '/api/control',
                 }
                 inject = f'<script>window.ACCESSLENS_CONFIG = {json.dumps(config_obj)};</script>'
                 if '</head>' in html:

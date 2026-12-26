@@ -174,6 +174,23 @@
             grid-template-columns: repeat(2, 1fr);
             gap: 8px;
         }
+        .controls-3 {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 8px;
+            margin-top: 8px;
+        }
+        .voice-status {
+            margin-top: 8px;
+            font-size: 0.78rem;
+            color: var(--muted);
+            min-height: 1.2em;
+        }
+        .btn-active {
+            background: rgba(79, 209, 197, 0.18);
+            border-color: var(--accent);
+            color: var(--accent);
+        }
         .btn {
             background: var(--surface-2);
             border: 1px solid var(--border);
@@ -230,7 +247,7 @@
 
         <div class="card">
             <div class="label">Clearer candidate corridor</div>
-            <div class="direction-val" id="directionText">Waiting for stream</div>
+            <div class="direction-val" id="directionText" aria-live="polite">Waiting for stream</div>
             <div class="kpis">
                 <div class="kpi">
                     <div class="kpi-title">Risk</div>
@@ -264,15 +281,30 @@
 
         <div class="card">
             <div class="label">Voice guidance</div>
-            <div class="message-box" id="messageText">Waiting for guidance alerts…</div>
+            <div class="message-box" id="messageText" role="status" aria-live="assertive">Waiting for guidance alerts…</div>
             <div class="urgency-track">
                 <div class="urgency-bar" id="urgencyBar"></div>
             </div>
         </div>
 
         <div class="card">
-            <div class="label">Live stream preview</div>
-            <button class="btn" id="toggleStreamBtn" style="width:100%;">Show Live Video Feed</button>
+            <div class="label">Voice commands &amp; quick actions</div>
+            <button class="btn" id="voiceCmdBtn" aria-pressed="false" style="width:100%;">Voice Commands: Off</button>
+            <div class="voice-status" id="voiceStatus" aria-live="polite">Tap to speak commands ("describe", "read sign", "find chair", "repeat", "mute").</div>
+            <div class="controls-3">
+                <button class="btn" id="describeBtn">Describe</button>
+                <button class="btn" id="readSignBtn">Read Sign</button>
+                <button class="btn" id="repeatBtn">Repeat</button>
+            </div>
+        </div>
+
+        <div class="card">
+            <div class="label">Camera &amp; live stream preview</div>
+            <div class="controls">
+                <button class="btn btn-primary" id="camStreamBtn" aria-pressed="false">Stream Rear Camera</button>
+                <button class="btn" id="toggleStreamBtn">Show Live Video Feed</button>
+            </div>
+            <div class="voice-status" id="camStatus" aria-live="polite"></div>
             <div class="stream-wrap" id="streamWrap">
                 <img id="streamImg" alt="AccessLens Live Stream" />
             </div>
@@ -311,6 +343,7 @@
         const host = window.location.hostname || 'localhost';
         const WS_URL = 'ws://' + host + ':' + wsPort;
         const STREAM_URL = cfg.streamUrl || '/stream.mjpg';
+        const CONTROL_URL = cfg.controlUrl || '/api/control';
 
         let ws = null;
         let reconnectDelayMs = 1000;
@@ -318,6 +351,9 @@
         let streamVisible = false;
         let pausedState = false;
         let mutedState = false;
+        let voiceCmdActive = false;
+        let recognition = null;
+        let ttsCooldownUntil = 0;
         const speechSynth = window.speechSynthesis;
 
         const statusDot = document.getElementById('statusDot');
@@ -333,6 +369,8 @@
         const yawValue = document.getElementById('yawValue');
         const streamWrap = document.getElementById('streamWrap');
         const streamImg = document.getElementById('streamImg');
+        const voiceCmdBtn = document.getElementById('voiceCmdBtn');
+        const voiceStatus = document.getElementById('voiceStatus');
 
         function connect() {
             ws = new WebSocket(WS_URL);
@@ -370,9 +408,156 @@
         }
 
         function sendControl(action, extra = {}) {
+            if (action === 'pause') pausedState = true;
+            if (action === 'resume') pausedState = false;
+            if (action === 'mute') mutedState = true;
+            if (action === 'unmute') mutedState = false;
+
             if (ws && ws.readyState === WebSocket.OPEN) {
                 ws.send(JSON.stringify({ type: 'control', action, ...extra }));
+                return Promise.resolve({ ok: true, via: 'ws' });
             }
+            return fetch(CONTROL_URL, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action, ...extra }),
+            })
+                .then((res) => res.json())
+                .then((data) => {
+                    const spoken = data && (data.message || data.summary);
+                    if (spoken) {
+                        handleAudioCommand({ text: spoken, urgency: 0.6 });
+                    }
+                    return data;
+                })
+                .catch((err) => {
+                    console.error('HTTP control fallback failed', err);
+                    return { ok: false, error: String(err) };
+                });
+        }
+
+        function parseVoiceCommand(transcript) {
+            const raw = String(transcript || '').trim().toLowerCase();
+            if (!raw) return null;
+            if (/\bunmute\b/.test(raw)) {
+                return { action: 'unmute' };
+            }
+            if (/\b(?:mute|quiet)\b/.test(raw)) {
+                return { action: 'mute' };
+            }
+            if (/\bpause\b/.test(raw)) {
+                return { action: 'pause' };
+            }
+            if (/\b(?:resume|continue)\b/.test(raw)) {
+                return { action: 'resume' };
+            }
+            if (/\bdescribe\b|what'?s ahead/.test(raw)) {
+                return { action: 'describe_scene' };
+            }
+            if (/\b(?:read|sign)\b/.test(raw)) {
+                return { action: 'read_text' };
+            }
+            if (/\brepeat\b|\bsay again\b/.test(raw)) {
+                return { action: 'repeat_last' };
+            }
+            const findMatch = raw.match(/(?:\bfind\b|\bwhere is\b|\blocate\b)\s+(.+)/);
+            if (findMatch && findMatch[1]) {
+                let query = findMatch[1]
+                    .replace(/^(?:a|an|the|my)\s+/i, '')
+                    .replace(/[?.!,]+$/g, '')
+                    .trim();
+                if (query) {
+                    return { action: 'find_object', query };
+                }
+            }
+            return null;
+        }
+
+        function updateVoiceButtonState() {
+            voiceCmdBtn.setAttribute('aria-pressed', voiceCmdActive ? 'true' : 'false');
+            voiceCmdBtn.textContent = voiceCmdActive ? 'Voice Commands: Listening' : 'Voice Commands: Off';
+            voiceCmdBtn.classList.toggle('btn-active', voiceCmdActive);
+        }
+
+        function stopVoiceRecognition() {
+            voiceCmdActive = false;
+            updateVoiceButtonState();
+            if (recognition) {
+                try {
+                    recognition.stop();
+                } catch (e) {}
+            }
+            voiceStatus.textContent = 'Voice commands off.';
+        }
+
+        function startVoiceRecognition() {
+            const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+            if (!SpeechRecognition) {
+                voiceStatus.textContent = 'Voice commands are not supported in this browser. Use the quick-tap buttons below.';
+                voiceCmdActive = false;
+                updateVoiceButtonState();
+                return;
+            }
+            if (!window.isSecureContext) {
+                voiceStatus.textContent = 'Microphone voice recognition requires HTTPS or localhost. Use the quick-tap buttons below.';
+                voiceCmdActive = false;
+                updateVoiceButtonState();
+                return;
+            }
+
+            if (!recognition) {
+                recognition = new SpeechRecognition();
+                recognition.lang = 'en-US';
+                recognition.continuous = true;
+                recognition.interimResults = false;
+
+                recognition.onresult = (event) => {
+                    if ((speechSynth && speechSynth.speaking) || Date.now() < ttsCooldownUntil) {
+                        return;
+                    }
+                    const lastIdx = event.results.length - 1;
+                    const res = event.results[lastIdx];
+                    if (!res || !res.isFinal || !res[0]) return;
+                    const transcript = String(res[0].transcript || '').trim();
+                    if (!transcript) return;
+                    const cmd = parseVoiceCommand(transcript);
+                    if (cmd) {
+                        voiceStatus.textContent = 'Heard: "' + transcript + '" -> ' + cmd.action;
+                        const extra = cmd.query ? { query: cmd.query } : {};
+                        sendControl(cmd.action, extra);
+                    } else {
+                        voiceStatus.textContent = 'Heard: "' + transcript + '" (not a recognized command)';
+                    }
+                };
+
+                recognition.onerror = (event) => {
+                    if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+                        voiceStatus.textContent = 'Microphone permission denied. Use the quick-tap buttons below.';
+                        voiceCmdActive = false;
+                        updateVoiceButtonState();
+                    } else if (event.error !== 'no-speech' && event.error !== 'aborted') {
+                        voiceStatus.textContent = 'Voice error: ' + event.error;
+                    }
+                };
+
+                recognition.onend = () => {
+                    if (voiceCmdActive) {
+                        setTimeout(() => {
+                            if (!voiceCmdActive) return;
+                            try {
+                                recognition.start();
+                            } catch (e) {}
+                        }, 250);
+                    }
+                };
+            }
+
+            voiceCmdActive = true;
+            updateVoiceButtonState();
+            voiceStatus.textContent = 'Listening for voice commands…';
+            try {
+                recognition.start();
+            } catch (e) {}
         }
 
         function handleSceneUpdate(data) {
@@ -435,6 +620,12 @@
                 const utterance = new SpeechSynthesisUtterance(text);
                 utterance.rate = 1.0 + urgency * 0.45;
                 utterance.volume = Math.min(1.0, 0.7 + urgency * 0.3);
+                utterance.onend = () => {
+                    ttsCooldownUntil = Date.now() + 400;
+                };
+                utterance.onerror = () => {
+                    ttsCooldownUntil = Date.now() + 400;
+                };
                 speechSynth.cancel();
                 speechSynth.speak(utterance);
             }
@@ -476,6 +667,87 @@
             }, true);
         }
 
+        const camStreamBtn = document.getElementById('camStreamBtn');
+        const camStatus = document.getElementById('camStatus');
+        let camStream = null;
+        let camVideo = null;
+        let camCanvas = null;
+        let camTimer = null;
+        let camSending = false;
+
+        function stopCameraStream(msg) {
+            if (camTimer) {
+                clearInterval(camTimer);
+                camTimer = null;
+            }
+            camSending = false;
+            if (camStream) {
+                camStream.getTracks().forEach((track) => track.stop());
+                camStream = null;
+            }
+            camVideo = null;
+            camStreamBtn.setAttribute('aria-pressed', 'false');
+            camStreamBtn.textContent = 'Stream Rear Camera';
+            if (msg !== undefined) camStatus.textContent = msg;
+        }
+
+        async function startCameraStream() {
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                camStatus.textContent = 'Rear camera streaming requires HTTPS or localhost in a supported mobile browser.';
+                return;
+            }
+            try {
+                camStream = await navigator.mediaDevices.getUserMedia({
+                    video: {
+                        facingMode: { ideal: 'environment' },
+                        width: { ideal: 640 },
+                        height: { ideal: 480 },
+                    },
+                    audio: false,
+                });
+                camVideo = document.createElement('video');
+                camVideo.srcObject = camStream;
+                camVideo.muted = true;
+                camVideo.playsInline = true;
+                await camVideo.play();
+
+                camCanvas = document.createElement('canvas');
+                camStreamBtn.setAttribute('aria-pressed', 'true');
+                camStreamBtn.textContent = 'Stop Rear Camera';
+                camStatus.textContent = 'Streaming rear camera (~15 FPS)…';
+
+                camTimer = setInterval(() => {
+                    if (!camVideo || camVideo.readyState < 2 || camSending) return;
+                    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+                    const w = camVideo.videoWidth || 640;
+                    const h = camVideo.videoHeight || 480;
+                    if (camCanvas.width !== w || camCanvas.height !== h) {
+                        camCanvas.width = w;
+                        camCanvas.height = h;
+                    }
+                    const ctx = camCanvas.getContext('2d');
+                    ctx.drawImage(camVideo, 0, 0, w, h);
+                    camSending = true;
+                    camCanvas.toBlob((blob) => {
+                        camSending = false;
+                        if (blob && ws && ws.readyState === WebSocket.OPEN) {
+                            ws.send(blob);
+                        }
+                    }, 'image/jpeg', 0.72);
+                }, 67);
+            } catch (err) {
+                stopCameraStream('Camera access failed: ' + (err && err.message ? err.message : err));
+            }
+        }
+
+        camStreamBtn.addEventListener('click', () => {
+            if (camStream) {
+                stopCameraStream('Rear camera stream stopped.');
+            } else {
+                startCameraStream();
+            }
+        });
+
         document.getElementById('toggleStreamBtn').addEventListener('click', () => {
             streamVisible = !streamVisible;
             if (streamVisible) {
@@ -505,6 +777,26 @@
 
         document.getElementById('calibrateBtn').addEventListener('click', () => {
             if (!gyroPermissionGranted) requestGyroPermission();
+        });
+
+        voiceCmdBtn.addEventListener('click', () => {
+            if (voiceCmdActive) {
+                stopVoiceRecognition();
+            } else {
+                startVoiceRecognition();
+            }
+        });
+
+        document.getElementById('describeBtn').addEventListener('click', () => {
+            sendControl('describe_scene');
+        });
+
+        document.getElementById('readSignBtn').addEventListener('click', () => {
+            sendControl('read_text');
+        });
+
+        document.getElementById('repeatBtn').addEventListener('click', () => {
+            sendControl('repeat_last');
         });
 
         connect();

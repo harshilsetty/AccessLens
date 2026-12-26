@@ -87,10 +87,13 @@ def test_mjpeg_server_fast_bind_and_api_endpoints(tmp_path):
         assert state_json['fps'] == 48.0
         assert 'frame' not in state_json
 
-        # /mobile injects ACCESSLENS_CONFIG
+        # /mobile injects ACCESSLENS_CONFIG with controlUrl and without leaking api_token
         code, _, mbody = _http_get(f'{base}/mobile')
         assert code == 200
-        assert '"wsPort": 9123' in mbody.decode('utf-8')
+        mbody_text = mbody.decode('utf-8')
+        assert '"wsPort": 9123' in mbody_text
+        assert '"controlUrl": "/api/control"' in mbody_text
+        assert 'tok-xyz' not in mbody_text
 
         # /api/control rejects unauthorized and accepts Bearer token
         with pytest.raises(urllib.error.HTTPError) as exc_401:

@@ -2,15 +2,20 @@
 Mobile Communication Server
 Handles bidirectional WebSocket communication with mobile companions for:
 - Fan-out delivery of prioritized audio alerts and live scene HUD telemetry
-- Receiving gyroscope orientation and remote control commands
+- Receiving live mobile camera JPEG frames, gyroscope orientation, and remote control commands
 """
 import asyncio
+import base64
+import binascii
 from collections import deque
 import json
 import logging
 import math
 import threading
+import time
 
+import cv2
+import numpy as np
 import websockets
 
 
@@ -33,6 +38,9 @@ class MobileServer:
         self._ready_event = threading.Event()
         self._start_error = None
         self._running = False
+        self._frame_cond = threading.Condition()
+        self._latest_frame = None
+        self._frame_seq = 0
 
     def start(self, wait_timeout=3.0):
         """Start the WebSocket server in a background thread and wait until bound."""
@@ -57,7 +65,12 @@ class MobileServer:
     def _run_server(self):
         async def serve_loop():
             self._async_stop = asyncio.Event()
-            async with websockets.serve(self._handle_client, self.host, self.port) as server:
+            async with websockets.serve(
+                self._handle_client,
+                self.host,
+                self.port,
+                max_size=4 * 1024 * 1024,
+            ) as server:
                 if server.sockets:
                     self.actual_port = int(server.sockets[0].getsockname()[1])
                 self._running = True
@@ -87,6 +100,49 @@ class MobileServer:
             except Exception:
                 pass
 
+    def _ingest_jpeg_bytes(self, jpeg_bytes: bytes) -> bool:
+        """Decode raw JPEG bytes to BGR and publish as the latest frame."""
+        if not jpeg_bytes:
+            return False
+        buf = np.frombuffer(jpeg_bytes, dtype=np.uint8)
+        if buf.size == 0:
+            return False
+        frame = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        if frame is None:
+            return False
+        with self._frame_cond:
+            self._latest_frame = frame
+            self._frame_seq += 1
+            self._frame_cond.notify_all()
+        return True
+
+    def notify_frame_waiters(self):
+        """Wake any threads currently waiting in wait_for_frame()."""
+        with self._frame_cond:
+            self._frame_cond.notify_all()
+
+    def wait_for_frame(self, last_seq: int, timeout: float = 1.0, stop_event: threading.Event | None = None):
+        """Wait until a frame newer than last_seq arrives or timeout/stop_event triggers."""
+        timeout = max(0.0, float(timeout))
+        deadline = time.monotonic() + timeout
+        with self._frame_cond:
+            while self._frame_seq <= last_seq:
+                if stop_event is not None and stop_event.is_set():
+                    return self._frame_seq, None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return self._frame_seq, None
+                self._frame_cond.wait(timeout=remaining)
+            if stop_event is not None and stop_event.is_set():
+                return self._frame_seq, None
+            frame = self._latest_frame.copy() if self._latest_frame is not None else None
+            return self._frame_seq, frame
+
+    def has_video_frame(self) -> bool:
+        """Return True once at least one decoded video frame has been received."""
+        with self._frame_cond:
+            return self._latest_frame is not None
+
     async def _handle_client(self, websocket, *_args):
         client_queue: asyncio.Queue = asyncio.Queue(maxsize=16)
         with self._lock:
@@ -97,10 +153,26 @@ class MobileServer:
         sender_task = asyncio.create_task(self._send_client_loop(websocket, client_queue))
         try:
             async for message in websocket:
+                if isinstance(message, (bytes, bytearray, memoryview)):
+                    if not self._ingest_jpeg_bytes(bytes(message)):
+                        logger.warning('Invalid binary JPEG frame from mobile client %s', client_addr)
+                    continue
                 try:
                     data = json.loads(message)
                     msg_type = data.get('type') if isinstance(data, dict) else None
-                    if msg_type == 'gyro':
+                    if msg_type == 'frame':
+                        encoded = data.get('data')
+                        if isinstance(encoded, str) and encoded:
+                            if ',' in encoded and encoded.lstrip().startswith('data:'):
+                                encoded = encoded.split(',', 1)[1]
+                            try:
+                                raw = base64.b64decode(encoded)
+                            except (binascii.Error, ValueError):
+                                logger.warning('Invalid base64 frame from mobile client %s', client_addr)
+                                continue
+                            if not self._ingest_jpeg_bytes(raw):
+                                logger.warning('Invalid JPEG frame payload from mobile client %s', client_addr)
+                    elif msg_type == 'gyro':
                         roll = float(data.get('roll', 0.0))
                         pitch = float(data.get('pitch', 0.0))
                         yaw = float(data.get('yaw', 0.0))
@@ -210,13 +282,17 @@ class MobileServer:
 
     def status(self):
         with self._lock:
-            return {
+            info = {
                 'running': self._running,
                 'host': self.host,
                 'port': self.actual_port,
                 'connected_clients': len(self._client_queues),
                 'gyro': self.gyro_data.copy(),
             }
+        with self._frame_cond:
+            info['has_video'] = self._latest_frame is not None
+            info['video_frames_received'] = self._frame_seq
+        return info
 
     def stop(self, timeout=3.0):
         loop = self.loop
@@ -231,4 +307,5 @@ class MobileServer:
         with self._lock:
             self._running = False
             self._client_queues.clear()
+        self.notify_frame_waiters()
         logger.info('Mobile WebSocket server stopped')

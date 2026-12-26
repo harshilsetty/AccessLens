@@ -1,5 +1,7 @@
+from collections import deque
 from dataclasses import dataclass
 import threading
+import time
 
 import numpy as np
 
@@ -116,6 +118,7 @@ class SpatialIntelligence:
         self._lock = threading.RLock()
         self._cached_depth_key = None
         self._cached_depth_values = None
+        self._track_distance_history = {}
 
     def update_config(self, config: SpatialConfig) -> None:
         if not isinstance(config, SpatialConfig):
@@ -133,9 +136,21 @@ class SpatialIntelligence:
         depth_version=None,
         depth_is_metric=False,
         walkable_info=None,
+        timestamp=None,
     ):
         with self._lock:
             cfg = self.config
+
+        ts = float(time.monotonic()) if timestamp is None else float(timestamp)
+        with self._lock:
+            stale_ids = []
+            for tid, hist in self._track_distance_history.items():
+                while hist and (ts - hist[0][0]) > 3.0:
+                    hist.popleft()
+                if not hist or (ts - hist[-1][0]) > 3.0:
+                    stale_ids.append(tid)
+            for tid in stale_ids:
+                del self._track_distance_history[tid]
 
         height, width = frame_shape[:2]
         if height <= 0 or width <= 0:
@@ -290,14 +305,61 @@ class SpatialIntelligence:
             velocity = list(matched_track.get('velocity', [0.0, 0.0])) if matched_track else [0.0, 0.0]
             area_growth = float(matched_track.get('area_growth', 0.0)) if matched_track else 0.0
             vy = float(velocity[1]) if len(velocity) >= 2 else 0.0
-            approaching = bool(
-                matched_track is not None
-                and (area_growth > 0.02 or (vy > 2.0 and vertical_position >= 0.45))
-            )
 
-            if cfg.enable_velocity_boost and approaching:
-                scale = min(1.0, max(area_growth / 0.08, max(0.0, vy) / 10.0, 0.5))
-                risk_score += cfg.approach_boost_max * scale
+            approach_speed_mps = None
+            ttc_s = None
+            has_metric_velocity = False
+
+            if (
+                depth_is_metric
+                and distance_m is not None
+                and matched_track is not None
+                and 'id' in matched_track
+            ):
+                track_id = int(matched_track['id'])
+                with self._lock:
+                    hist = self._track_distance_history.get(track_id)
+                    if hist is None:
+                        hist = deque(maxlen=8)
+                        self._track_distance_history[track_id] = hist
+                    if not hist or depth_version is None or depth_version != hist[-1][2]:
+                        hist.append((ts, float(distance_m), depth_version))
+                    samples = list(hist)
+
+                if len(samples) >= 2 and (samples[-1][0] - samples[0][0]) >= 0.20:
+                    t0 = samples[0][0]
+                    t_arr = np.array([s[0] - t0 for s in samples], dtype=np.float64)
+                    d_arr = np.array([s[1] for s in samples], dtype=np.float64)
+                    t_mean = float(t_arr.mean())
+                    d_mean = float(d_arr.mean())
+                    denom = float(np.sum((t_arr - t_mean) ** 2))
+                    if denom > 1e-12:
+                        slope = float(np.sum((t_arr - t_mean) * (d_arr - d_mean)) / denom)
+                        raw_speed = -slope
+                        if abs(raw_speed) < 0.15:
+                            raw_speed = 0.0
+                        approach_speed_mps = float(np.clip(raw_speed, -15.0, 15.0))
+                        has_metric_velocity = True
+                        if approach_speed_mps >= 0.20:
+                            raw_ttc = distance_m / approach_speed_mps
+                            if raw_ttc <= 10.0:
+                                ttc_s = round(raw_ttc, 2)
+
+            if has_metric_velocity:
+                approaching = bool(approach_speed_mps is not None and approach_speed_mps >= 0.25)
+            else:
+                approaching = bool(
+                    matched_track is not None
+                    and (area_growth > 0.02 or (vy > 2.0 and vertical_position >= 0.45))
+                )
+
+            if cfg.enable_velocity_boost:
+                if ttc_s is not None and ttc_s <= 4.0:
+                    scale = min(1.0, max(0.5, (4.0 - ttc_s) / 3.0))
+                    risk_score += cfg.approach_boost_max * scale
+                elif approaching:
+                    scale = min(1.0, max(area_growth / 0.08, max(0.0, vy) / 10.0, 0.5))
+                    risk_score += cfg.approach_boost_max * scale
 
             if cfg.enable_semantic_weights and str(label).lower() in HIGH_PRIORITY_CLASSES:
                 risk_score += cfg.semantic_boost_max
@@ -345,6 +407,9 @@ class SpatialIntelligence:
                 'depth_valid_fraction': depth_coverage,
                 'corridor_overlap': corridor_overlap,
                 'approaching': approaching,
+                'approach_speed_mps': approach_speed_mps,
+                'ttc_s': ttc_s,
+                'ttc': ttc_s,
                 'velocity': [float(velocity[0]), float(vy)],
                 'risk_score': float(risk_score),
                 'risk_level': risk_level,

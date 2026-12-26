@@ -6,6 +6,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from config import (
     CLASS_PRESETS,
+    DEFAULT_CONFIG_PATH,
+    ENVIRONMENT_PROFILES,
     RISK_PRESETS,
     LoggingConfig,
     PipelineConfig,
@@ -78,3 +80,44 @@ def test_presets_and_logging_setup(tmp_path):
     assert log_file.is_file()
     assert 'structured log check' in log_file.read_text(encoding='utf-8')
     configure_logging(LoggingConfig(level='INFO', json_format=False, log_file=None), force=True)
+
+
+def test_environment_profiles_schema_and_yaml_mirror():
+    import yaml
+    from audio_guidance import COOLDOWN_KEYS
+    from depth import VALID_DEPTH_BACKENDS
+
+    expected_profiles = {'Indoor Room', 'Outdoor Street', 'Crowded Hallway'}
+    required_fields = {
+        'yolo_weights',
+        'fallback_weights',
+        'imgsz',
+        'conf',
+        'depth_backend',
+        'skip_depth',
+        'risk_preset',
+        'class_preset',
+        'velocity_boost',
+        'semantic_weights',
+        'audio_cooldowns',
+    }
+
+    assert set(ENVIRONMENT_PROFILES.keys()) == expected_profiles
+
+    for name, profile in ENVIRONMENT_PROFILES.items():
+        assert required_fields.issubset(profile.keys()), f'{name} missing required fields'
+        assert profile['imgsz'] >= 64
+        assert 0.0 <= profile['conf'] <= 1.0
+        assert profile['depth_backend'] in VALID_DEPTH_BACKENDS
+        assert profile['skip_depth'] >= 1
+        assert profile['risk_preset'] in RISK_PRESETS
+        assert profile['class_preset'] in CLASS_PRESETS
+        assert isinstance(profile['velocity_boost'], bool)
+        assert isinstance(profile['semantic_weights'], bool)
+        cooldowns = profile['audio_cooldowns']
+        assert set(cooldowns.keys()) == set(COOLDOWN_KEYS)
+        assert all(val >= 0 for val in cooldowns.values())
+
+    yaml_data = yaml.safe_load(DEFAULT_CONFIG_PATH.read_text(encoding='utf-8'))
+    assert 'profiles' in yaml_data
+    assert yaml_data['profiles'] == ENVIRONMENT_PROFILES

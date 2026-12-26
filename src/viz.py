@@ -132,10 +132,12 @@ def _draw_boxes(vis, objects, width, compact=False):
         track_id = obj.get('track_id')
         id_prefix = f'#{track_id} ' if track_id is not None else ''
         approach_tag = ' [APPROACHING]' if obj.get('approaching') else ''
+        ttc_s = obj.get('ttc_s')
+        ttc_tag = f' TTC {ttc_s:.1f}s' if ttc_s is not None and ttc_s <= 5.0 else ''
         dist_m = obj.get('distance_m')
         if compact:
             dist_suffix = f' {dist_m:.1f}m' if dist_m is not None else ''
-            label = f"{id_prefix}{obj['class_name']}{dist_suffix} {obj['risk_level']}{approach_tag}"
+            label = f"{id_prefix}{obj['class_name']}{dist_suffix} {obj['risk_level']}{approach_tag}{ttc_tag}"
         else:
             proximity = obj.get('relative_proximity')
             if dist_m is not None:
@@ -144,7 +146,7 @@ def _draw_boxes(vis, objects, width, compact=False):
                 proximity_label = proximity.replace('_IN_FRAME', '') if proximity else 'DEPTH N/A'
             label = (
                 f"{id_prefix}{obj['class_name']} {obj['confidence']:.2f} "
-                f"{obj['risk_level']} {obj['zone']} {proximity_label}{approach_tag}"
+                f"{obj['risk_level']} {obj['zone']} {proximity_label}{approach_tag}{ttc_tag}"
             )
         text_y = max(18, y1 - 7)
         text_width = cv2.getTextSize(

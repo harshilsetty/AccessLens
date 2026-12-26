@@ -54,3 +54,60 @@ def test_mobile_server_multi_client_broadcast_and_gyro():
     finally:
         server.stop(timeout=3.0)
         assert not server.is_running()
+
+
+def test_mobile_server_websocket_video_frame_ingestion():
+    import base64
+    import cv2
+    import numpy as np
+
+    def make_jpeg(bgr):
+        img = np.zeros((40, 60, 3), dtype=np.uint8)
+        img[:, :] = bgr
+        ok, buf = cv2.imencode('.jpg', img, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+        assert ok
+        return buf.tobytes()
+
+    server = MobileServer(host='127.0.0.1', port=0)
+    port = server.start(wait_timeout=3.0)
+    assert port > 0
+    assert server.has_video_frame() is False
+    assert server.status()['has_video'] is False
+    assert server.status()['video_frames_received'] == 0
+
+    blue_jpeg = make_jpeg((255, 0, 0))
+    green_jpeg = make_jpeg((0, 255, 0))
+
+    async def exercise():
+        uri = f'ws://127.0.0.1:{port}'
+        async with websockets.connect(uri) as ws:
+            # 1. Binary JPEG WebSocket frame (zero base64 overhead)
+            await ws.send(blue_jpeg)
+            seq1, frame1 = await asyncio.to_thread(server.wait_for_frame, 0, 2.0)
+            assert seq1 == 1
+            assert isinstance(frame1, np.ndarray)
+            assert frame1.shape == (40, 60, 3)
+            assert frame1.dtype == np.uint8
+            mean1 = frame1.mean(axis=(0, 1))
+            assert mean1[0] > 200 and mean1[1] < 30 and mean1[2] < 30
+
+            # 2. Base64 JSON fallback frame
+            b64_payload = base64.b64encode(green_jpeg).decode('ascii')
+            await ws.send(json.dumps({'type': 'frame', 'data': b64_payload}))
+            seq2, frame2 = await asyncio.to_thread(server.wait_for_frame, seq1, 2.0)
+            assert seq2 == 2
+            assert isinstance(frame2, np.ndarray)
+            assert frame2.shape == (40, 60, 3)
+            assert frame2.dtype == np.uint8
+            mean2 = frame2.mean(axis=(0, 1))
+            assert mean2[1] > 200 and mean2[0] < 30 and mean2[2] < 30
+
+    try:
+        asyncio.run(exercise())
+        assert server.has_video_frame() is True
+        st = server.status()
+        assert st['has_video'] is True
+        assert st['video_frames_received'] == 2
+    finally:
+        server.stop(timeout=3.0)
+        assert not server.is_running()

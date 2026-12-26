@@ -14,6 +14,15 @@ PRIORITY = {
 
 VALID_AUDIO_STYLES = ('classic', 'natural')
 
+COOLDOWN_KEYS = (
+    'low_cooldown',
+    'medium_cooldown',
+    'high_cooldown',
+    'no_path_cooldown',
+    'natural_repeat_cooldown',
+    'natural_min_gap',
+)
+
 
 @dataclass(frozen=True)
 class AudioConfig:
@@ -74,7 +83,14 @@ class AudioGuidance:
         self.update_controls(enabled=enabled)
         return self.status()
 
-    def update_controls(self, enabled=None, volume=None, rate=None, style=None):
+    def update_controls(
+        self,
+        enabled=None,
+        volume=None,
+        rate=None,
+        style=None,
+        cooldowns=None,
+    ):
         with self._lock:
             was_muted = not self._enabled or self.config.volume == 0
             updates = {}
@@ -84,6 +100,10 @@ class AudioGuidance:
                 updates['rate'] = int(rate)
             if style is not None:
                 updates['style'] = str(style).lower()
+            if isinstance(cooldowns, dict):
+                for key in COOLDOWN_KEYS:
+                    if key in cooldowns and cooldowns[key] is not None:
+                        updates[key] = float(cooldowns[key])
             if updates:
                 self.config = replace(self.config, **updates)
             if enabled is not None:
@@ -108,6 +128,8 @@ class AudioGuidance:
                 'signature': ('DROPOFF',),
                 'distance_m': None,
                 'approaching': True,
+                'zone': 'CENTRE',
+                'ttc_s': None,
             }
 
         if direction == 'NO_CLEAR_PATH':
@@ -119,6 +141,8 @@ class AudioGuidance:
                 'signature': ('NO_CLEAR_PATH',),
                 'distance_m': None,
                 'approaching': False,
+                'zone': 'CENTRE',
+                'ttc_s': None,
             }
 
         # Ignore LOW-risk background clutter in natural mode
@@ -134,6 +158,8 @@ class AudioGuidance:
                     'distance_m': None,
                     'approaching': False,
                     'is_clear_cue': True,
+                    'zone': 'CENTRE',
+                    'ttc_s': None,
                 }
             return None
 
@@ -156,9 +182,25 @@ class AudioGuidance:
 
         loc = {'LEFT': 'on your left', 'CENTRE': 'ahead', 'RIGHT': 'on your right'}[zone]
         dist_m = obstacle.get('distance_m')
-        has_dist = isinstance(dist_m, (int, float)) and math.isfinite(dist_m) and dist_m > 0
+        has_dist = (
+            not isinstance(dist_m, bool)
+            and isinstance(dist_m, (int, float))
+            and math.isfinite(dist_m)
+            and dist_m > 0
+        )
         dist_tag = f', {dist_m:.1f} metres' if has_dist else ''
         approaching = bool(obstacle.get('approaching'))
+        raw_ttc = obstacle.get('ttc_s')
+        ttc_s = (
+            float(raw_ttc)
+            if (
+                not isinstance(raw_ttc, bool)
+                and isinstance(raw_ttc, (int, float))
+                and math.isfinite(raw_ttc)
+                and raw_ttc >= 0
+            )
+            else None
+        )
 
         preferred_score = score_values[direction]
         other_scores = [v for z, v in score_values.items() if z != direction]
@@ -172,7 +214,9 @@ class AudioGuidance:
         side_word = {'LEFT': 'left', 'RIGHT': 'right'}.get(direction, '')
 
         if category == 'HIGH':
-            if approaching:
+            if approaching and ttc_s is not None and ttc_s <= 3.0:
+                message = f'Watch out, {raw_name} approaching {loc}, {ttc_s:.1f} seconds.'
+            elif approaching:
                 message = f'Watch out, {raw_name} approaching {loc}{dist_tag}.'
             elif has_clear_side and zone == 'CENTRE':
                 message = f'{name_cap} close ahead{dist_tag}, step {side_word}.'
@@ -199,6 +243,8 @@ class AudioGuidance:
             'signature': (category, raw_name.lower(), zone, direction if has_clear_side else None),
             'distance_m': float(dist_m) if has_dist else None,
             'approaching': approaching,
+            'zone': zone,
+            'ttc_s': ttc_s,
         }
 
     def _select_alert(self, scene):
@@ -246,6 +292,7 @@ class AudioGuidance:
                 'urgency': 1.0,
                 'message': 'No clear path identified. Please stop and assess.',
                 'signature': ('NO_CLEAR_PATH',),
+                'zone': 'CENTRE',
             }
 
         if not valid_objects:
@@ -324,6 +371,7 @@ class AudioGuidance:
             'urgency': normalized_risk,
             'message': message,
             'signature': signature,
+            'zone': zone,
         }
 
     def submit(self, scene, now=None):
@@ -339,12 +387,18 @@ class AudioGuidance:
                 else max(0.0, now - self._last_submitted_at)
             )
             if str(self.config.style).lower() == 'natural':
-                cooldown = {
-                    'LOW': self.config.natural_repeat_cooldown,
-                    'MEDIUM': max(self.config.medium_cooldown, 8.0),
-                    'HIGH': max(self.config.high_cooldown, 4.5),
-                    'NO_CLEAR_PATH': max(self.config.no_path_cooldown, 5.0),
-                }[alert['category']]
+                is_clear_cue = bool(alert.get('is_clear_cue', False))
+                ttc_s = alert.get('ttc_s')
+                imminent_ttc = ttc_s is not None and ttc_s <= 2.0
+                if is_clear_cue:
+                    cooldown = 3.5
+                else:
+                    cooldown = {
+                        'LOW': self.config.natural_repeat_cooldown,
+                        'MEDIUM': max(self.config.medium_cooldown, 8.0),
+                        'HIGH': max(self.config.high_cooldown, 4.5),
+                        'NO_CLEAR_PATH': max(self.config.no_path_cooldown, 5.0),
+                    }[alert['category']]
                 same_scene = alert['signature'] == self._last_signature
                 dist_now = alert.get('distance_m')
                 got_much_closer = (
@@ -353,12 +407,21 @@ class AudioGuidance:
                     and (self._last_distance_m - dist_now) >= 0.45
                 )
                 priority_escalation = alert['priority'] > self._last_priority
-                if same_scene and not got_much_closer and not alert.get('approaching'):
+                if (
+                    same_scene
+                    and not got_much_closer
+                    and not alert.get('approaching')
+                    and not imminent_ttc
+                ):
                     if elapsed < self.config.natural_repeat_cooldown:
                         return None
-                if elapsed < self.config.natural_min_gap and not priority_escalation:
+                if elapsed < self.config.natural_min_gap and not (
+                    priority_escalation or imminent_ttc
+                ):
                     return None
-                if elapsed < cooldown and not (priority_escalation or got_much_closer):
+                if elapsed < cooldown and not (
+                    priority_escalation or got_much_closer or imminent_ttc
+                ):
                     return None
             else:
                 cooldown = {

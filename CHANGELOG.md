@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [2.3.0] — 2026-12-26
+
+### Added
+- **Real Metric Approach Speed & Time-to-Collision (`src/spatial.py`, `src/viz.py`, `src/dashboard_runtime.py`)**: Per-`track_id` metric distance history with async `depth_version` deduplication, OLS approach speed (`approach_speed_mps`), real `ttc_s`/`ttc` (`<= 10.0s`), TTC-scaled velocity boost, and `TTC` HUD badges.
+- **On-Demand Scene Describer & OCR Sign Reader (`src/scene_reader.py`)**: Instant `<1ms` natural room/path summarizer (`describe_scene`), target finder (`find_object_in_scene`), and lazy-loaded `SignTextReader` (`rapidocr_onnxruntime`) reading pre-overlay `_raw_frame` pixels.
+- **Low-Latency Persistent Windows SAPI TTS (`src/tts.py`)**: Persistent PowerShell JSON-lines SAPI worker (`<30ms` per subsequent utterance) with automatic fallback compatibility, clean shutdown, and `interrupt=True` priority preemption.
+- **Natural Guide TTC Polish & Live Cooldowns (`src/audio_guidance.py`)**: Urgency TTC phrasing (`<= 3.0s`), dedicated `3.5s` clear-path cue cooldown, alert `zone` routing to binaural stereo cues, and hot-updatable `cooldowns`.
+- **One-Click Environment Profiles (`src/config.py`, `config/default.yaml`, `dashboard.py`)**: `Indoor Room`, `Outdoor Street`, and `Crowded Hallway` presets configuring detector weights, depth engine, risk sensitivity, class filters, and audio cooldowns.
+- **Hands-Free Accessibility (`mobile.html`, `dashboard.py`, `src/mjpeg_server.py`)**: Web Speech Recognition voice commands (`describe`, `read sign`, `repeat`, `find <object>`, `pause`, `resume`, `mute`, `unmute`) with TTS echo-loop guard, ARIA live regions, HTTP REST fallback, and zero-rerun dashboard keyboard shortcuts (`Space`, `M`, `D`, `R`, `T`).
+
+---
+
 ## [2.1.0] — 2026-12-26
 
 ### Added

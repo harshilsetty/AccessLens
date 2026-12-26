@@ -21,7 +21,7 @@ for _path in (str(PROJECT_ROOT), str(SRC_DIR)):
         sys.path.remove(_path)
     sys.path.insert(0, _path)
 
-from config import CLASS_PRESETS, RISK_PRESETS, load_config  # noqa: E402
+from config import CLASS_PRESETS, ENVIRONMENT_PROFILES, RISK_PRESETS, load_config  # noqa: E402
 from dashboard_runtime import DashboardRuntime  # noqa: E402
 from logging_config import configure_logging  # noqa: E402
 from model_cache import default_model_cache  # noqa: E402
@@ -358,12 +358,28 @@ def _inject_theme(high_contrast: bool):
 
 
 def _init_state():
+    finetuned_exists = (PROJECT_ROOT / 'models' / 'accesslens_homeobjects_best.pt').is_file()
+    default_model_profile = (
+        'Fine-Tuned Indoor Obstacles (YOLO11s · HomeObjects-3K)'
+        if finetuned_exists else 'General COCO (yolov8n.pt)'
+    )
+    default_imgsz = 640 if finetuned_exists else _APP_CONFIG.pipeline.imgsz
+    valid_sizes = (320, 384, 416, 512, 640)
+    if default_imgsz not in valid_sizes:
+        default_imgsz = min(valid_sizes, key=lambda v: abs(v - int(default_imgsz)))
     defaults = {
         'accesslens_runtime': None,
+        'env_profile': 'Custom',
+        'model_profile': default_model_profile,
+        'custom_weights': _APP_CONFIG.pipeline.yolo_weights,
+        'inference_size': default_imgsz,
+        'depth_engine_label': 'MiDaS Small v2.1 (Relative · Fastest)',
+        'depth_every': _APP_CONFIG.pipeline.skip_depth,
         'audio_enabled': _APP_CONFIG.audio.enabled,
         'audio_volume': _APP_CONFIG.audio.volume,
         'audio_rate': _APP_CONFIG.audio.rate,
         'audio_style': 'Natural Guide (Concise)',
+        'audio_cooldowns': None,
         'overlay_mode': _APP_CONFIG.pipeline.overlay_mode.title(),
         'detection_conf': _APP_CONFIG.pipeline.conf,
         'risk_preset': 'Balanced',
@@ -378,10 +394,114 @@ def _init_state():
         'last_dashboard_error': None,
         'last_snapshot_bytes': None,
         'last_snapshot_path': None,
+        'find_object_query': '',
+        'last_action_message': None,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = value
+
+
+def _apply_environment_profile():
+    profile_name = st.session_state.get('env_profile')
+    if profile_name not in ENVIRONMENT_PROFILES:
+        return
+    prof = ENVIRONMENT_PROFILES[profile_name]
+    finetuned_path = PROJECT_ROOT / 'models' / 'accesslens_homeobjects_best.pt'
+    weights = str(prof.get('yolo_weights', 'yolov8n.pt'))
+    if 'accesslens_homeobjects_best.pt' in weights:
+        if finetuned_path.is_file():
+            st.session_state['model_profile'] = 'Fine-Tuned Indoor Obstacles (YOLO11s · HomeObjects-3K)'
+        else:
+            fallback = str(prof.get('fallback_weights', 'yolov8n.pt'))
+            st.session_state['model_profile'] = (
+                'General COCO (yolov8n.pt)' if fallback == 'yolov8n.pt' else 'Custom weights path'
+            )
+            st.session_state['custom_weights'] = fallback
+    elif weights == 'yolov8n.pt':
+        st.session_state['model_profile'] = 'General COCO (yolov8n.pt)'
+    else:
+        st.session_state['model_profile'] = 'Custom weights path'
+        st.session_state['custom_weights'] = weights
+
+    valid_sizes = (320, 384, 416, 512, 640)
+    target_imgsz = int(prof.get('imgsz', 320))
+    st.session_state['inference_size'] = (
+        target_imgsz if target_imgsz in valid_sizes
+        else min(valid_sizes, key=lambda v: abs(v - target_imgsz))
+    )
+    st.session_state['detection_conf'] = float(prof.get('conf', 0.25))
+    depth_backend = str(prof.get('depth_backend', 'midas_small')).lower()
+    st.session_state['depth_engine_label'] = (
+        'Depth Anything V2 Metric-Indoor (Metres)'
+        if 'depth_anything' in depth_backend else 'MiDaS Small v2.1 (Relative · Fastest)'
+    )
+    st.session_state['depth_every'] = int(prof.get('skip_depth', 3))
+    if prof.get('risk_preset') in RISK_PRESETS:
+        st.session_state['risk_preset'] = prof['risk_preset']
+    if prof.get('class_preset') in CLASS_PRESETS:
+        st.session_state['class_preset'] = prof['class_preset']
+    st.session_state['velocity_boost'] = bool(prof.get('velocity_boost', True))
+    st.session_state['semantic_weights'] = bool(prof.get('semantic_weights', True))
+    st.session_state['audio_cooldowns'] = dict(prof.get('audio_cooldowns') or {})
+
+
+def _inject_keyboard_shortcuts(mjpeg_port: int, is_paused: bool, is_muted: bool):
+    cfg_json = json.dumps({
+        'port': int(mjpeg_port),
+        'paused': bool(is_paused),
+        'muted': bool(is_muted),
+    })
+    components.html(
+        f"""
+        <script>
+        (function() {{
+            const parentWin = window.parent;
+            if (!parentWin || !parentWin.document) return;
+            parentWin._accesslensKeyCfg = {cfg_json};
+            if (parentWin._accesslensKeysBound) return;
+            parentWin._accesslensKeysBound = true;
+
+            parentWin.document.addEventListener('keydown', function(e) {{
+                const cfg = parentWin._accesslensKeyCfg;
+                if (!cfg || !cfg.port) return;
+                if (e.ctrlKey || e.metaKey || e.altKey) return;
+                const target = e.target || parentWin.document.activeElement;
+                const tag = target && target.tagName ? target.tagName.toUpperCase() : '';
+                if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (target && target.isContentEditable)) {{
+                    return;
+                }}
+
+                let action = null;
+                const key = (e.key || '').toLowerCase();
+                if (e.code === 'Space') {{
+                    e.preventDefault();
+                    cfg.paused = !cfg.paused;
+                    action = cfg.paused ? 'pause' : 'resume';
+                }} else if (key === 'm') {{
+                    cfg.muted = !cfg.muted;
+                    action = cfg.muted ? 'mute' : 'unmute';
+                }} else if (key === 'd') {{
+                    action = 'describe_scene';
+                }} else if (key === 'r') {{
+                    action = 'repeat_last';
+                }} else if (key === 't') {{
+                    action = 'read_text';
+                }}
+                if (!action) return;
+
+                const host = parentWin.location.hostname || 'localhost';
+                fetch('http://' + host + ':' + cfg.port + '/api/control', {{
+                    method: 'POST',
+                    headers: {{ 'Content-Type': 'application/json' }},
+                    body: JSON.stringify({{ action: action }}),
+                }}).catch(function() {{}});
+            }});
+        }})();
+        </script>
+        """,
+        height=0,
+    )
 
 
 def _get_lan_ip() -> str:
@@ -822,10 +942,19 @@ def main():
     )
 
     with st.sidebar:
+        st.markdown('#### Environment Profile')
+        st.selectbox(
+            'Environment profile',
+            ('Custom', *ENVIRONMENT_PROFILES.keys()),
+            key='env_profile',
+            on_change=_apply_environment_profile,
+            label_visibility='collapsed',
+        )
+
         st.markdown('#### Source')
         input_kind = st.radio(
             'Input',
-            ('Webcam', 'Video file', 'IP / RTSP Stream'),
+            ('Webcam', 'Video file', 'IP / RTSP Stream', 'Phone Camera (Mobile PWA)'),
             label_visibility='collapsed',
         )
         stream_valid = True
@@ -840,7 +969,7 @@ def main():
                 label_visibility='collapsed',
             )
             source = None
-        else:
+        elif input_kind == 'IP / RTSP Stream':
             uploaded_video = None
             rtsp_url = st.text_input(
                 'Stream URL',
@@ -850,6 +979,10 @@ def main():
             if rtsp_url and not stream_valid:
                 st.caption('URL must start with rtsp://, http://, or https://')
             source = rtsp_url or None
+        else:
+            uploaded_video = None
+            source = 'mobile://camera'
+            st.caption('Enables Mobile Companion automatically. Scan the QR code below and tap Stream Rear Camera on your phone.')
 
         st.markdown('#### View & Detection')
         overlay_choice = st.selectbox(
@@ -905,9 +1038,11 @@ def main():
             if runtime is not None:
                 runtime.trigger_test_alert()
 
-        with st.expander('Mobile Companion', expanded=False):
+        is_phone_source = input_kind == 'Phone Camera (Mobile PWA)'
+        with st.expander('Mobile Companion', expanded=is_phone_source):
             mobile_enabled = st.toggle('Enable Mobile WebSocket Server', key='mobile_enabled')
-            if runtime is not None and snapshot.get('mjpeg_port') and mobile_enabled:
+            effective_mobile_enabled = bool(mobile_enabled or is_phone_source)
+            if runtime is not None and snapshot.get('mjpeg_port') and effective_mobile_enabled:
                 lan_ip = _get_lan_ip()
                 mobile_url = f"http://{lan_ip}:{snapshot['mjpeg_port']}/mobile"
                 st.code(mobile_url, language=None)
@@ -919,27 +1054,26 @@ def main():
             if finetuned_path.is_file():
                 model_options.insert(0, 'Fine-Tuned Indoor Obstacles (YOLO11s · HomeObjects-3K)')
             model_options.append('Custom weights path')
-            model_profile = st.selectbox('Detector model', tuple(model_options), index=0)
+            if st.session_state.get('model_profile') not in model_options:
+                st.session_state['model_profile'] = model_options[0]
+            model_profile = st.selectbox('Detector model', tuple(model_options), key='model_profile')
             if model_profile == 'Fine-Tuned Indoor Obstacles (YOLO11s · HomeObjects-3K)':
                 model_weights = str(finetuned_path)
-                default_imgsz = 640
             elif model_profile == 'General COCO (yolov8n.pt)':
                 model_weights = _APP_CONFIG.pipeline.yolo_weights
-                default_imgsz = _APP_CONFIG.pipeline.imgsz
             else:
-                model_weights = st.text_input('YOLO weights', value=_APP_CONFIG.pipeline.yolo_weights)
-                default_imgsz = _APP_CONFIG.pipeline.imgsz
+                model_weights = st.text_input('YOLO weights', key='custom_weights')
             inference_size = st.select_slider(
                 'Inference size',
-                options=(320, 416, 512, 640),
-                value=default_imgsz,
+                options=(320, 384, 416, 512, 640),
+                key='inference_size',
             )
             device_choice = st.selectbox('Compute device', ('auto', 'cuda:0', 'cpu'), index=0)
             precision_choice = st.selectbox('Precision', ('fp16', 'fp32'), index=0)
             depth_engine_label = st.selectbox(
                 'Depth engine',
                 ('MiDaS Small v2.1 (Relative · Fastest)', 'Depth Anything V2 Metric-Indoor (Metres)'),
-                index=0,
+                key='depth_engine_label',
             )
             depth_backend = (
                 'depth_anything_v2_metric'
@@ -955,7 +1089,7 @@ def main():
                 'Depth every Nth frame',
                 min_value=1,
                 max_value=30,
-                value=_APP_CONFIG.pipeline.skip_depth,
+                key='depth_every',
             )
             velocity_boost = st.toggle('Approach velocity boost', key='velocity_boost')
             semantic_weights = st.toggle('Semantic hazard weights', key='semantic_weights')
@@ -1031,6 +1165,7 @@ def main():
                     audio_volume=int(audio_volume),
                     audio_rate=int(audio_rate),
                     audio_style=audio_style_code,
+                    audio_cooldowns=st.session_state.get('audio_cooldowns'),
                     source_is_temporary=temporary_source,
                     conf=float(detection_conf),
                     device=device_choice,
@@ -1043,7 +1178,7 @@ def main():
                     mjpeg_host=_APP_CONFIG.server.mjpeg_host,
                     mjpeg_port=_APP_CONFIG.server.mjpeg_port,
                     api_token=_APP_CONFIG.server.api_token,
-                    mobile_enabled=bool(mobile_enabled),
+                    mobile_enabled=effective_mobile_enabled,
                     mobile_host=_APP_CONFIG.server.mobile_host,
                     mobile_port=_APP_CONFIG.server.mobile_port,
                     reconnect_attempts=_APP_CONFIG.pipeline.reconnect_attempts,
@@ -1059,6 +1194,16 @@ def main():
                 st.session_state.accesslens_runtime = new_runtime
                 st.session_state.last_dashboard_error = None
                 st.session_state.last_snapshot_bytes = None
+                st.session_state['_synced_audio'] = (
+                    bool(audio_enabled),
+                    int(audio_volume),
+                    int(audio_rate),
+                    audio_style_code,
+                    tuple(sorted((st.session_state.get('audio_cooldowns') or {}).items())),
+                )
+                st.session_state['_synced_overlay'] = overlay_choice.lower()
+                st.session_state['_synced_det'] = (float(detection_conf), CLASS_PRESETS.get(class_preset))
+                st.session_state['_synced_spatial'] = spatial_cfg
                 st.rerun()
             except Exception as exc:
                 if temporary_path is not None:
@@ -1084,31 +1229,51 @@ def main():
             st.session_state.last_snapshot_path = str(saved_path) if saved_path else None
 
     if runtime is not None:
-        current_snap = runtime.snapshot(include_frame=False)
-        current_controls = current_snap['audio_status']
-        if (
-            current_controls.get('enabled') != bool(audio_enabled)
-            or runtime.audio_volume != int(audio_volume)
-            or runtime.audio_rate != int(audio_rate)
-            or getattr(runtime, 'audio_style', 'classic') != audio_style_code
-        ):
+        audio_cooldowns = st.session_state.get('audio_cooldowns')
+        desired_audio = (
+            bool(audio_enabled),
+            int(audio_volume),
+            int(audio_rate),
+            audio_style_code,
+            tuple(sorted((audio_cooldowns or {}).items())),
+        )
+        if st.session_state.get('_synced_audio') is None:
+            st.session_state['_synced_audio'] = desired_audio
+        elif st.session_state['_synced_audio'] != desired_audio:
+            prev_audio = st.session_state['_synced_audio']
             runtime.set_audio_controls(
-                enabled=bool(audio_enabled),
-                volume=int(audio_volume),
-                rate=int(audio_rate),
-                style=audio_style_code,
+                enabled=bool(audio_enabled) if prev_audio[0] != desired_audio[0] else None,
+                volume=int(audio_volume) if prev_audio[1] != desired_audio[1] else None,
+                rate=int(audio_rate) if prev_audio[2] != desired_audio[2] else None,
+                style=audio_style_code if prev_audio[3] != desired_audio[3] else None,
+                cooldowns=audio_cooldowns if prev_audio[4] != desired_audio[4] else None,
             )
-        if current_snap.get('overlay_mode') != overlay_choice.lower():
-            runtime.set_overlay_mode(overlay_choice.lower())
+            st.session_state['_synced_audio'] = desired_audio
+
+        desired_overlay = overlay_choice.lower()
+        if st.session_state.get('_synced_overlay') is None:
+            st.session_state['_synced_overlay'] = desired_overlay
+        elif st.session_state['_synced_overlay'] != desired_overlay:
+            runtime.set_overlay_mode(desired_overlay)
+            st.session_state['_synced_overlay'] = desired_overlay
+
         target_classes = CLASS_PRESETS.get(class_preset)
-        if abs(float(current_snap.get('conf', 0.2)) - float(detection_conf)) > 1e-4 or runtime.allowed_classes != target_classes:
+        desired_det = (float(detection_conf), target_classes)
+        if st.session_state.get('_synced_det') is None:
+            st.session_state['_synced_det'] = desired_det
+        elif st.session_state['_synced_det'] != desired_det:
             runtime.set_detection_controls(
                 conf=float(detection_conf),
                 allowed_classes=target_classes,
             )
+            st.session_state['_synced_det'] = desired_det
+
         desired_spatial = _build_spatial_config(risk_preset, velocity_boost, semantic_weights)
-        if runtime.spatial_config != desired_spatial:
+        if st.session_state.get('_synced_spatial') is None:
+            st.session_state['_synced_spatial'] = desired_spatial
+        elif st.session_state['_synced_spatial'] != desired_spatial:
             runtime.set_spatial_config(desired_spatial)
+            st.session_state['_synced_spatial'] = desired_spatial
         snapshot = runtime.snapshot(include_frame=False)
 
     active_session = snapshot['state'] in ('loading', 'running', 'paused', 'stopping')
@@ -1126,6 +1291,11 @@ def main():
 
                 _live_status_fragment()
                 _render_mjpeg_player(mjpeg_port)
+                _inject_keyboard_shortcuts(
+                    mjpeg_port=mjpeg_port,
+                    is_paused=(snapshot['state'] == 'paused' or bool(snapshot.get('paused'))),
+                    is_muted=not bool((snapshot.get('audio_status') or {}).get('enabled', True)),
+                )
             else:
                 @st.fragment(run_every=0.25)
                 def _live_loading_fragment():
@@ -1138,6 +1308,42 @@ def main():
                     '<div class="al-empty">Starting GPU pipeline and live video stream…</div>',
                     unsafe_allow_html=True,
                 )
+
+            qa_c1, qa_c2, qa_c3 = st.columns(3)
+            with qa_c1:
+                if st.button('Describe Scene (D)', key='qa_describe_btn', width='stretch'):
+                    msg = runtime.describe_current_scene()
+                    st.session_state.last_action_message = msg
+                    st.toast(msg)
+            with qa_c2:
+                if st.button('Read Sign (T)', key='qa_read_sign_btn', width='stretch'):
+                    res = runtime.read_visible_text()
+                    st.session_state.last_action_message = res.get('summary')
+                    st.toast(res.get('summary') or 'Sign check complete.')
+            with qa_c3:
+                if st.button('Repeat Last (R)', key='qa_repeat_btn', width='stretch'):
+                    msg = runtime.repeat_last_alert()
+                    st.session_state.last_action_message = msg
+                    st.toast(msg)
+
+            find_c1, find_c2 = st.columns([3, 1])
+            with find_c1:
+                find_query = st.text_input(
+                    'Find object',
+                    key='find_object_query',
+                    placeholder='Find object (e.g. chair, door, person)…',
+                    label_visibility='collapsed',
+                )
+            with find_c2:
+                if st.button('Find', key='qa_find_btn', width='stretch'):
+                    clean_q = str(find_query or '').strip()
+                    if clean_q:
+                        msg = runtime.find_object(clean_q)
+                        st.session_state.last_action_message = msg
+                        st.toast(msg)
+            if st.session_state.get('last_action_message'):
+                st.caption(f"Last query: {st.session_state['last_action_message']}")
+            st.caption('Shortcuts: Space Pause/Resume · M Mute/Unmute · D Describe · R Repeat · T Read Sign')
 
             if st.session_state.last_snapshot_bytes:
                 sc1, sc2 = st.columns([2, 1])

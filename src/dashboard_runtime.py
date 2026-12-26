@@ -10,25 +10,28 @@ import time
 import cv2
 
 try:
-    from .audio_guidance import AudioConfig, AudioGuidance
+    from .audio_guidance import AudioConfig, AudioGuidance, COOLDOWN_KEYS
     from .config import VALID_OVERLAY_MODES
     from .mjpeg_server import MJPEGStreamServer
     from .mobile_server import MobileServer
     from .model_cache import default_model_cache
     from .recorder import SessionRecorder, save_snapshot_bytes, save_snapshot_file
+    from .scene_reader import SignTextReader, describe_scene, find_object_in_scene
     from .segmentation import WalkableSurfaceSegmenter
     from .spatial import SpatialConfig, SpatialIntelligence
     from .spatial_audio import BinauralCueEngine
     from .telemetry import RuntimeTelemetry
     from .utils import iou
+    from .video_sources import classify_source, create_capture
     from .viz import draw_overlay
 except ImportError:
-    from audio_guidance import AudioConfig, AudioGuidance
+    from audio_guidance import AudioConfig, AudioGuidance, COOLDOWN_KEYS
     from config import VALID_OVERLAY_MODES
     from mjpeg_server import MJPEGStreamServer
     from mobile_server import MobileServer
     from model_cache import default_model_cache
     from recorder import SessionRecorder, save_snapshot_bytes, save_snapshot_file
+    from scene_reader import SignTextReader, describe_scene, find_object_in_scene
     from segmentation import WalkableSurfaceSegmenter
     from spatial import SpatialConfig, SpatialIntelligence
     from spatial_audio import BinauralCueEngine
@@ -37,6 +40,7 @@ except ImportError:
         from src.utils import iou
     except ImportError:
         from utils import iou
+    from video_sources import classify_source, create_capture
     from viz import draw_overlay
 
 
@@ -75,6 +79,7 @@ class DashboardRuntime:
         audio_volume=100,
         audio_rate=0,
         audio_style='classic',
+        audio_cooldowns=None,
         source_is_temporary=False,
         detector_factory=None,
         tracker_factory=None,
@@ -122,6 +127,7 @@ class DashboardRuntime:
         self.audio_volume = int(audio_volume)
         self.audio_rate = int(audio_rate)
         self.audio_style = str(audio_style or 'classic').lower()
+        self.audio_cooldowns = dict(audio_cooldowns) if audio_cooldowns else None
         self.source_is_temporary = bool(source_is_temporary)
         self._detector_factory = detector_factory
         self._tracker_factory = tracker_factory
@@ -154,6 +160,7 @@ class DashboardRuntime:
         self.enable_binaural_cues = bool(enable_binaural_cues)
         self._segmenter = WalkableSurfaceSegmenter()
         self._binaural = BinauralCueEngine(enabled=self.enable_binaural_cues)
+        self._sign_reader = SignTextReader()
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -173,6 +180,7 @@ class DashboardRuntime:
         self._state = 'idle'
         self._paused = False
         self._error = None
+        self._raw_frame = None
         self._frame = None
         self._scene = None
         self._audio_status = {
@@ -201,6 +209,7 @@ class DashboardRuntime:
             self._state = 'loading'
             self._paused = False
             self._error = None
+            self._raw_frame = None
             self._frame = None
             self._latest_jpeg = None
             self._scene = None
@@ -238,29 +247,17 @@ class DashboardRuntime:
             return True
 
     def _is_webcam_source(self):
-        return isinstance(self.source, int) or str(self.source).isdigit()
+        return classify_source(self.source) == 'webcam'
 
     def _is_live_stream_source(self):
-        if self._is_webcam_source():
-            return True
-        if isinstance(self.source, str):
-            low = self.source.strip().lower()
-            return low.startswith(('rtsp://', 'http://', 'https://'))
-        return False
+        return classify_source(self.source) in ('webcam', 'stream', 'mobile')
 
-    def _open_capture(self):
-        if self._is_webcam_source():
-            index = int(self.source)
-            if self._capture_factory is cv2.VideoCapture and sys.platform == 'win32':
-                cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
-                if cap.isOpened():
-                    self._configure_webcam(cap)
-                    return cap
-                cap.release()
-            cap = self._capture_factory(index)
-            self._configure_webcam(cap)
-            return cap
-        return self._capture_factory(str(self.source))
+    def _open_capture(self, mobile_server=None):
+        return create_capture(
+            self.source,
+            capture_factory=self._capture_factory,
+            mobile_server=mobile_server,
+        )
 
     @staticmethod
     def _configure_webcam(capture):
@@ -291,9 +288,24 @@ class DashboardRuntime:
         return self._telemetry.to_prometheus()
 
     def _handle_mobile_control(self, data):
-        action = str(data.get('action', '')).lower()
-        if action in ('pause', 'resume', 'mute', 'unmute'):
-            self.handle_api_control({'action': action})
+        action = str(data.get('action', '')).strip().lower()
+        if action in (
+            'pause',
+            'resume',
+            'mute',
+            'unmute',
+            'describe_scene',
+            'repeat_last',
+            'find_object',
+            'read_text',
+        ):
+            payload = {'action': action}
+            if 'query' in data and data['query'] is not None:
+                payload['query'] = data['query']
+            try:
+                self.handle_api_control(payload)
+            except ValueError as exc:
+                logger.warning('Ignoring invalid mobile control payload %r: %s', payload, exc)
 
     def _run(self):
         speaker = None
@@ -394,30 +406,31 @@ class DashboardRuntime:
                 self._spatial_engine = spatial_engine
                 self._speaker = speaker
 
+            audio_cfg_kwargs = {
+                'enabled': self.audio_enabled,
+                'volume': self.audio_volume,
+                'rate': self.audio_rate,
+                'style': self.audio_style,
+            }
+            if self.audio_cooldowns:
+                for key, value in self.audio_cooldowns.items():
+                    if key in COOLDOWN_KEYS and value is not None:
+                        audio_cfg_kwargs[key] = float(value)
             audio_guidance = AudioGuidance(
                 speaker,
-                AudioConfig(
-                    enabled=self.audio_enabled,
-                    volume=self.audio_volume,
-                    rate=self.audio_rate,
-                    style=self.audio_style,
-                ),
+                AudioConfig(**audio_cfg_kwargs),
             )
             self._audio_guidance = audio_guidance
             audio_status = audio_guidance.status()
             with self._lock:
                 self._audio_status = audio_status
 
-            capture = self._open_capture()
-            with self._lock:
-                self._capture = capture
-            if not capture.isOpened():
-                raise RuntimeError(f'Cannot open selected source: {self.source}')
+            source_kind = classify_source(self.source)
+            if source_kind == 'mobile':
+                self.mobile_enabled = True
+            use_mobile_server = self.mobile_enabled or (source_kind == 'mobile')
 
-            if auto_record:
-                self._recorder.start()
-
-            if self.mobile_enabled:
+            if use_mobile_server:
                 try:
                     mobile_server = MobileServer(
                         host=self.mobile_host,
@@ -434,6 +447,15 @@ class DashboardRuntime:
 
             with self._lock:
                 self._mobile_server = mobile_server
+
+            capture = self._open_capture(mobile_server=mobile_server)
+            with self._lock:
+                self._capture = capture
+            if not capture.isOpened():
+                raise RuntimeError(f'Cannot open selected source: {self.source}')
+
+            if auto_record:
+                self._recorder.start()
 
             frame_index = 0
             last_depth = None
@@ -507,7 +529,7 @@ class DashboardRuntime:
             depth_thread.start()
 
             mobile_html_path = Path(__file__).resolve().parents[1] / 'mobile.html'
-            mjpeg_host = '0.0.0.0' if self.mobile_enabled else self.mjpeg_host
+            mjpeg_host = '0.0.0.0' if use_mobile_server else self.mjpeg_host
             mjpeg_server = MJPEGStreamServer(
                 host=mjpeg_host,
                 port=self.mjpeg_port,
@@ -546,11 +568,16 @@ class DashboardRuntime:
                     'walkable_info' in analyze_sig.parameters
                     or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in analyze_sig.parameters.values())
                 )
+                spatial_supports_timestamp = (
+                    'timestamp' in analyze_sig.parameters
+                    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in analyze_sig.parameters.values())
+                )
             except (TypeError, ValueError):
                 spatial_supports_tracks = False
                 spatial_supports_depth_ver = False
                 spatial_supports_metric = False
                 spatial_supports_walkable = False
+                spatial_supports_timestamp = False
 
             last_grab_seq = 0
             consecutive_drops = 0
@@ -580,6 +607,10 @@ class DashboardRuntime:
                 if not ok or frame is None:
                     if self._stop_event.is_set():
                         break
+                    if source_kind == 'mobile':
+                        if not capture.isOpened():
+                            break
+                        continue
                     if not is_live_stream:
                         break
 
@@ -603,7 +634,7 @@ class DashboardRuntime:
                         capture.release()
                     except Exception:
                         pass
-                    capture = self._open_capture()
+                    capture = self._open_capture(mobile_server=mobile_server)
                     with self._lock:
                         self._capture = capture
                     if capture.isOpened():
@@ -672,6 +703,8 @@ class DashboardRuntime:
                         spatial_kwargs['depth_is_metric'] = is_metric_depth
                     if spatial_supports_walkable and walkable_info is not None:
                         spatial_kwargs['walkable_info'] = walkable_info
+                    if spatial_supports_timestamp:
+                        spatial_kwargs['timestamp'] = time.monotonic()
                     last_scene = spatial_engine.analyze(
                         frame.shape,
                         detections,
@@ -684,8 +717,9 @@ class DashboardRuntime:
                     alert = audio_guidance.submit(last_scene)
                     if alert is not None and self.audio_enabled and self.enable_binaural_cues:
                         alert_zone = (
-                            last_objects[0].get('zone', 'CENTRE')
-                            if last_objects else last_scene.get('preferred_direction', 'CENTRE')
+                            alert.get('zone')
+                            or (last_objects[0].get('zone') if last_objects else None)
+                            or last_scene.get('preferred_direction', 'CENTRE')
                         )
                         self._binaural.play_cue(
                             zone=alert_zone,
@@ -724,6 +758,7 @@ class DashboardRuntime:
                 audio_status = audio_guidance.status()
                 with self._lock:
                     overlay_mode = self.overlay_mode
+                    self._raw_frame = frame.copy()
 
                 t_ov = time.perf_counter()
                 if scene_updated:
@@ -870,7 +905,7 @@ class DashboardRuntime:
             spatial_obj['risk'] = spatial_obj['risk_score']
             spatial_obj['class'] = spatial_obj['class_id']
             spatial_obj['polygon'] = None
-            spatial_obj['ttc'] = None
+            spatial_obj['ttc'] = spatial_obj.get('ttc_s')
             objects.append(spatial_obj)
         return objects
 
@@ -945,7 +980,7 @@ class DashboardRuntime:
             self._events.appendleft(event)
         self._recorder.write_event(event)
 
-    def set_audio_controls(self, enabled=None, volume=None, rate=None, style=None):
+    def set_audio_controls(self, enabled=None, volume=None, rate=None, style=None, cooldowns=None):
         with self._lock:
             if enabled is not None:
                 self.audio_enabled = bool(enabled)
@@ -955,6 +990,8 @@ class DashboardRuntime:
                 self.audio_rate = int(rate)
             if style is not None:
                 self.audio_style = str(style).lower()
+            if cooldowns is not None:
+                self.audio_cooldowns = dict(cooldowns)
             guidance = self._audio_guidance
             audio_enabled = self.audio_enabled
             audio_volume = self.audio_volume
@@ -966,6 +1003,7 @@ class DashboardRuntime:
                 volume=audio_volume,
                 rate=audio_rate,
                 style=audio_style,
+                cooldowns=cooldowns,
             )
         else:
             status = {
@@ -1077,6 +1115,89 @@ class DashboardRuntime:
                 self._audio_status = guidance.status()
         return ok
 
+    def _speak_on_demand(self, message: str, urgency: float = 0.6, priority: int = 80, category: str = 'MEDIUM', side=None):
+        with self._lock:
+            guidance = self._audio_guidance
+            speaker = self._speaker
+            mobile_server = self._mobile_server
+            volume = self.audio_volume
+            rate = self.audio_rate
+            enabled = self.audio_enabled
+        if enabled and speaker is not None and message:
+            try:
+                speaker.speak(
+                    message,
+                    urgency=urgency,
+                    priority=priority,
+                    volume=volume,
+                    rate=rate,
+                )
+            except Exception:
+                logger.exception('On-demand speech failed')
+        if mobile_server is not None and mobile_server.is_connected() and message:
+            try:
+                mobile_server.send_audio_command(
+                    message,
+                    urgency=urgency,
+                    side=side,
+                    priority=category,
+                )
+            except Exception:
+                logger.exception('On-demand mobile audio broadcast failed')
+        if guidance is not None:
+            try:
+                status = guidance.status()
+                with self._lock:
+                    self._audio_status = status
+            except Exception:
+                pass
+
+    def describe_current_scene(self) -> str:
+        with self._lock:
+            scene = self._scene
+        msg = describe_scene(scene)
+        side = scene.get('preferred_direction') if isinstance(scene, dict) else None
+        self._speak_on_demand(msg, urgency=0.6, priority=80, category='MEDIUM', side=side)
+        return msg
+
+    def repeat_last_alert(self) -> str:
+        with self._lock:
+            audio_status = dict(self._audio_status)
+            guidance = self._audio_guidance
+        if guidance is not None:
+            try:
+                audio_status = guidance.status()
+            except Exception:
+                pass
+        msg = (
+            audio_status.get('last_spoken')
+            or audio_status.get('last_alert')
+            or 'No recent alert to repeat.'
+        )
+        self._speak_on_demand(msg, urgency=0.6, priority=80, category='MEDIUM')
+        return msg
+
+    def find_object(self, query: str) -> str:
+        with self._lock:
+            scene = self._scene
+        msg = find_object_in_scene(scene, query)
+        self._speak_on_demand(msg, urgency=0.6, priority=80, category='MEDIUM')
+        return msg
+
+    def read_visible_text(self) -> dict:
+        with self._lock:
+            raw = self._raw_frame.copy() if self._raw_frame is not None else None
+        if raw is None:
+            result = {
+                'ok': False,
+                'texts': [],
+                'summary': 'No camera frame available yet.',
+            }
+        else:
+            result = self._sign_reader.read_text(raw)
+        self._speak_on_demand(result['summary'], urgency=0.6, priority=80, category='MEDIUM')
+        return result
+
     def handle_api_control(self, payload: dict) -> dict:
         if not isinstance(payload, dict) or 'action' not in payload:
             raise ValueError('Control payload must specify an action')
@@ -1089,6 +1210,17 @@ class DashboardRuntime:
             return {'ok': True, 'audio_status': self.set_audio_controls(enabled=False)}
         if action == 'unmute':
             return {'ok': True, 'audio_status': self.set_audio_controls(enabled=True)}
+        if action == 'describe_scene':
+            return {'ok': True, 'message': self.describe_current_scene()}
+        if action == 'repeat_last':
+            return {'ok': True, 'message': self.repeat_last_alert()}
+        if action == 'find_object':
+            query = str(payload.get('query') or '').strip()
+            if not query:
+                raise ValueError('find_object requires non-empty query')
+            return {'ok': True, 'message': self.find_object(query)}
+        if action == 'read_text':
+            return {'ok': True, **self.read_visible_text()}
         if action == 'set_overlay':
             if 'mode' not in payload:
                 raise ValueError('set_overlay requires mode')

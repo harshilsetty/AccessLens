@@ -430,3 +430,228 @@ def test_tts_rejects_invalid_settings_and_drains_queue_on_shutdown():
         assert worker.speak('bad volume', volume=101) is False
     finally:
         worker.stop()
+
+
+class FakePersistentPowerShellProcess:
+    def __init__(self, block_text=None):
+        import io
+        import json as _json
+        import queue as _queue
+
+        self._json = _json
+        self._out_q = _queue.Queue()
+        self.payloads = []
+        self.returncode = None
+        self.stdin_closed = False
+        self.terminated = False
+        self.blocked_entered = threading.Event()
+        self.block_release = threading.Event()
+        self._block_text = block_text
+        self.stderr = io.StringIO('')
+
+        proc = self
+
+        class _Stdin:
+            def write(self, data):
+                if proc.stdin_closed or proc.returncode is not None:
+                    raise BrokenPipeError('stdin closed')
+                item = proc._json.loads(data.strip())
+                proc.payloads.append(item)
+                if proc._block_text is not None and item['text'] == proc._block_text:
+                    proc.blocked_entered.set()
+                    proc._out_q.put('__BLOCK__')
+                else:
+                    proc._out_q.put('OK\n')
+                return len(data)
+
+            def flush(self):
+                pass
+
+            def close(self):
+                proc.stdin_closed = True
+                if proc.returncode is None:
+                    proc.returncode = 0
+                proc._out_q.put('')
+
+        class _Stdout:
+            def readline(self):
+                token = proc._out_q.get()
+                if token == '__BLOCK__':
+                    proc.block_release.wait(timeout=2)
+                    if proc.terminated:
+                        return ''
+                    return 'OK\n'
+                return token
+
+            def close(self):
+                pass
+
+        self.stdin = _Stdin()
+        self.stdout = _Stdout()
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+    def terminate(self):
+        self.terminated = True
+        self.returncode = 1
+        self.block_release.set()
+        self._out_q.put('')
+
+    def kill(self):
+        self.terminate()
+
+
+def test_persistent_windows_powershell_reuses_single_process_and_closes_on_stop(monkeypatch):
+    spawned = []
+
+    def fake_popen(*_args, **_kwargs):
+        proc = FakePersistentPowerShellProcess()
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(tts_module, 'sys', SimpleNamespace(platform='win32'))
+    monkeypatch.setattr(tts_module.subprocess, 'Popen', fake_popen)
+
+    worker = TTSWorker()
+    try:
+        assert worker.speak('first alert', priority=50, volume=85, rate=1)
+        assert worker.speak('second alert', priority=50, volume=90, rate=2)
+        deadline = time.time() + 2
+        while worker.status()['last_spoken'] != 'second alert' and time.time() < deadline:
+            time.sleep(0.01)
+        assert len(spawned) == 1
+        assert [p['text'] for p in spawned[0].payloads] == ['first alert', 'second alert']
+        assert spawned[0].payloads[0] == {'text': 'first alert', 'volume': 85, 'rate': 1}
+        assert spawned[0].payloads[1] == {'text': 'second alert', 'volume': 90, 'rate': 2}
+    finally:
+        worker.stop(timeout=1)
+
+    assert spawned[0].stdin_closed is True
+    assert worker.status()['state'] == 'stopped'
+    assert worker.status()['error'] is None
+
+
+def test_interrupt_terminates_lower_priority_and_respawns_persistent_process(monkeypatch):
+    spawned = []
+    first_spawned = threading.Event()
+
+    def fake_popen(*_args, **_kwargs):
+        block = 'slow low' if not spawned else None
+        proc = FakePersistentPowerShellProcess(block_text=block)
+        spawned.append(proc)
+        first_spawned.set()
+        return proc
+
+    monkeypatch.setattr(tts_module, 'sys', SimpleNamespace(platform='win32'))
+    monkeypatch.setattr(tts_module.subprocess, 'Popen', fake_popen)
+
+    worker = TTSWorker()
+    try:
+        assert worker.speak('slow low', priority=20)
+        assert first_spawned.wait(timeout=1)
+        assert spawned[0].blocked_entered.wait(timeout=1)
+        assert worker.speak('urgent high', priority=90, clear_queue=True, interrupt=True)
+        deadline = time.time() + 2
+        while worker.status()['last_spoken'] != 'urgent high' and time.time() < deadline:
+            time.sleep(0.01)
+        assert spawned[0].terminated is True
+        assert len(spawned) == 2
+        assert worker.status()['last_spoken'] == 'urgent high'
+        assert worker.status()['error'] is None
+    finally:
+        worker.stop(timeout=1)
+
+
+def test_natural_ttc_alert_zones_clear_cooldown_and_imminent_bypass():
+    speaker = FakeSpeaker()
+    guidance = AudioGuidance(speaker, AudioConfig(style='natural'))
+
+    # HIGH + approaching + ttc_s <= 3.0 uses TTC phrasing and includes zone
+    ttc_scene = {
+        'preferred_direction': 'RIGHT',
+        'corridor_scores': {'LEFT': 0.3, 'CENTRE': 0.2, 'RIGHT': 0.8},
+        'objects': [{
+            'class_id': 0,
+            'class_name': 'person',
+            'zone': 'CENTRE',
+            'risk_level': 'HIGH',
+            'risk_score': 0.92,
+            'confidence': 0.95,
+            'approaching': True,
+            'ttc_s': 2.4,
+            'distance_m': 1.8,
+        }],
+    }
+    alert = guidance.submit(ttc_scene, now=0.0)
+    assert alert is not None
+    assert alert['message'] == 'Watch out, person approaching ahead, 2.4 seconds.'
+    assert alert['zone'] == 'CENTRE'
+
+    # Imminent TTC (<= 2.0s) bypasses natural_min_gap (2.5s)
+    imminent_scene = {
+        'preferred_direction': 'RIGHT',
+        'corridor_scores': {'LEFT': 0.3, 'CENTRE': 0.1, 'RIGHT': 0.8},
+        'objects': [{
+            'class_id': 0,
+            'class_name': 'bicycle',
+            'zone': 'LEFT',
+            'risk_level': 'HIGH',
+            'risk_score': 0.95,
+            'confidence': 0.95,
+            'approaching': True,
+            'ttc_s': 1.5,
+            'distance_m': 1.2,
+        }],
+    }
+    imminent_alert = guidance.submit(imminent_scene, now=0.5)
+    assert imminent_alert is not None
+    assert imminent_alert['message'] == 'Watch out, bicycle approaching on your left, 1.5 seconds.'
+    assert imminent_alert['zone'] == 'LEFT'
+
+    # Clear cue uses dedicated 3.5s cooldown and includes zone='CENTRE'
+    clear_scene = {
+        'preferred_direction': 'CENTRE',
+        'corridor_scores': {'LEFT': 0.8, 'CENTRE': 0.9, 'RIGHT': 0.8},
+        'objects': [],
+    }
+    assert guidance.submit(clear_scene, now=3.5) is None  # elapsed=3.0 < 3.5
+    clear_alert = guidance.submit(clear_scene, now=4.0)  # elapsed=3.5 >= 3.5
+    assert clear_alert is not None
+    assert clear_alert['message'] == 'All clear ahead.'
+    assert clear_alert['zone'] == 'CENTRE'
+
+    # Drop-off and NO_CLEAR_PATH include zone='CENTRE'
+    dropoff_alert = guidance.submit({**clear_scene, 'dropoff_warning': True}, now=5.0)
+    assert dropoff_alert is not None
+    assert dropoff_alert['zone'] == 'CENTRE'
+
+    blocked_alert = guidance.submit({**clear_scene, 'preferred_direction': 'NO_CLEAR_PATH'}, now=12.0)
+    assert blocked_alert is not None
+    assert blocked_alert['zone'] == 'CENTRE'
+
+
+def test_update_controls_hot_updates_cooldowns():
+    guidance = AudioGuidance(FakeSpeaker(), AudioConfig(style='natural'))
+    guidance.update_controls(
+        cooldowns={
+            'low_cooldown': 9.0,
+            'medium_cooldown': 4.0,
+            'high_cooldown': 1.2,
+            'no_path_cooldown': 1.8,
+            'natural_repeat_cooldown': 8.5,
+            'natural_min_gap': 1.5,
+        }
+    )
+    assert guidance.config.low_cooldown == pytest.approx(9.0)
+    assert guidance.config.medium_cooldown == pytest.approx(4.0)
+    assert guidance.config.high_cooldown == pytest.approx(1.2)
+    assert guidance.config.no_path_cooldown == pytest.approx(1.8)
+    assert guidance.config.natural_repeat_cooldown == pytest.approx(8.5)
+    assert guidance.config.natural_min_gap == pytest.approx(1.5)
+
+    with pytest.raises(ValueError):
+        guidance.update_controls(cooldowns={'high_cooldown': -1.0})

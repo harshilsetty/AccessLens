@@ -366,5 +366,226 @@ def test_natural_voice_mode_is_human_concise_and_non_repetitive():
     assert a_drop is not None and 'drop-off ahead' in a_drop['message'].lower()
 
 
+def test_dashboard_runtime_scene_reader_controls_raw_frame_and_ttc(tmp_path):
+    import pytest
+
+    # 1. Verify _match_tracks preserves metric ttc_s on spatial_obj['ttc']
+    matched = DashboardRuntime._match_tracks(
+        {
+            'objects': [
+                {
+                    'bbox': [10, 10, 60, 80],
+                    'detection_index': 0,
+                    'risk_score': 0.8,
+                    'class_id': 0,
+                    'ttc_s': 1.75,
+                }
+            ]
+        },
+        [{'id': 7, 'bbox': [10, 10, 60, 80]}],
+    )
+    assert matched[0]['track_id'] == 7
+    assert matched[0]['ttc'] == 1.75
+
+    # 2. Verify on-demand controls, _raw_frame isolation, and audio_cooldowns
+    raw_pixel_value = 37
+    raw_frame = np.full((90, 240, 3), raw_pixel_value, dtype=np.uint8)
+    spoken_log = []
+    ocr_received_frames = []
+
+    class OneFrameCapture:
+        def __init__(self, _src):
+            self.sent = False
+
+        def isOpened(self):
+            return True
+
+        def read(self):
+            if not self.sent:
+                self.sent = True
+                return True, raw_frame.copy()
+            return False, None
+
+        def release(self):
+            pass
+
+    class StubDetector:
+        device = 'cpu'
+        model = SimpleNamespace(names={0: 'chair'})
+
+        def __init__(self, **_kw):
+            pass
+
+        def detect(self, _frame):
+            return [[80, 20, 160, 85, 0.92, 0]]
+
+    class StubDepth:
+        device = 'cpu'
+        is_metric = True
+
+        def estimate(self, frame, _boxes):
+            return np.full(frame.shape[:2], 1.4, dtype=np.float32)
+
+    class RecordingSpeaker:
+        def speak(self, text, **kw):
+            spoken_log.append((text, kw))
+            return True
+
+        def status(self):
+            return {
+                'state': 'ready',
+                'last_spoken': spoken_log[-1][0] if spoken_log else None,
+                'last_spoken_priority': None,
+                'queued': 0,
+                'error': None,
+            }
+
+        def stop(self):
+            pass
+
+    class StubSignReader:
+        def read_text(self, frame):
+            ocr_received_frames.append(frame.copy())
+            return {'ok': True, 'texts': ['EXIT'], 'summary': 'Sign reads: EXIT.'}
+
+    runtime = DashboardRuntime(
+        source='fake_clip.mp4',
+        detector_factory=StubDetector,
+        depth_factory=StubDepth,
+        speaker_factory=RecordingSpeaker,
+        capture_factory=OneFrameCapture,
+        audio_cooldowns={'high_cooldown': 3.25},
+        recording_dir=str(tmp_path / 'sessions'),
+    )
+    runtime._sign_reader = StubSignReader()
+
+    # Before any frame: read_text returns graceful unavailable message; repeat_last falls back
+    pre_read = runtime.handle_api_control({'action': 'read_text'})
+    assert pre_read['ok'] is False
+    assert 'No camera frame available yet.' in pre_read['summary']
+
+    pre_repeat = runtime.handle_api_control({'action': 'repeat_last'})
+    assert pre_repeat['ok'] is True
+    assert pre_repeat['message'] == 'No recent alert to repeat.'
+
+    with pytest.raises(ValueError):
+        runtime.handle_api_control({'action': 'find_object', 'query': '   '})
+
+    runtime.start()
+    runtime._thread.join(timeout=5)
+    assert not runtime._thread.is_alive()
+
+    # Audio cooldowns applied from __init__ and hot-updatable via set_audio_controls
+    assert runtime._audio_guidance is not None
+    assert runtime._audio_guidance.config.high_cooldown == 3.25
+    runtime.set_audio_controls(cooldowns={'high_cooldown': 1.75})
+    assert runtime._audio_guidance.config.high_cooldown == 1.75
+
+    # _raw_frame must hold clean pre-overlay pixels, distinct from annotated _frame
+    assert runtime._raw_frame is not None
+    assert runtime._frame is not None
+    assert np.array_equal(runtime._raw_frame, raw_frame)
+    assert not np.array_equal(runtime._frame, raw_frame)
+
+    # describe_scene, find_object, repeat_last, read_text via handle_api_control
+    desc_res = runtime.handle_api_control({'action': 'describe_scene'})
+    assert desc_res['ok'] is True
+    assert 'chair' in desc_res['message'].lower()
+
+    find_res = runtime.handle_api_control({'action': 'find_object', 'query': 'chair'})
+    assert find_res['ok'] is True
+    assert 'chair' in find_res['message'].lower()
+
+    repeat_res = runtime.handle_api_control({'action': 'repeat_last'})
+    assert repeat_res['ok'] is True
+    assert repeat_res['message'] != 'No recent alert to repeat.'
+
+    read_res = runtime.handle_api_control({'action': 'read_text'})
+    assert read_res['ok'] is True
+    assert read_res['texts'] == ['EXIT']
+    assert len(ocr_received_frames) == 1
+    assert np.array_equal(ocr_received_frames[0], raw_frame)
+
+    # Mobile control forwarding for new voice actions
+    before_spoken = len(spoken_log)
+    runtime._handle_mobile_control({'action': 'find_object', 'query': 'chair'})
+    assert len(spoken_log) == before_spoken + 1
+    assert 'chair' in spoken_log[-1][0].lower()
+
+
+def test_dashboard_runtime_mobile_camera_source_integration(tmp_path):
+    import cv2
+    import time
+
+    class StubDetector:
+        device = 'cpu'
+        model = SimpleNamespace(names={0: 'chair'})
+
+        def __init__(self, **_kw):
+            pass
+
+        def detect(self, _frame):
+            return [[80, 20, 160, 85, 0.90, 0]]
+
+    class StubDepth:
+        device = 'cpu'
+
+        def estimate(self, frame, _boxes):
+            return np.full(frame.shape[:2], 2.0, dtype=np.float32)
+
+    class StubSpeaker:
+        def speak(self, *_a, **_kw):
+            return True
+
+        def status(self):
+            return {'state': 'ready', 'last_spoken': None, 'last_spoken_priority': None, 'queued': 0, 'error': None}
+
+        def stop(self):
+            pass
+
+    runtime = DashboardRuntime(
+        source='mobile://camera',
+        mobile_enabled=False,
+        mobile_host='127.0.0.1',
+        mobile_port=0,
+        detector_factory=StubDetector,
+        depth_factory=StubDepth,
+        speaker_factory=StubSpeaker,
+        recording_dir=str(tmp_path / 'sessions'),
+    )
+    assert runtime._is_live_stream_source() is True
+    runtime.start()
+    try:
+        # Wait for runtime to reach running state with MobileServer auto-enabled
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            snap = runtime.snapshot(include_frame=False)
+            if snap['state'] == 'running' and runtime._mobile_server is not None:
+                break
+            time.sleep(0.05)
+
+        assert runtime.mobile_enabled is True
+        assert runtime._mobile_server is not None
+        assert runtime.snapshot(include_frame=False)['state'] == 'running'
+
+        # Push one JPEG frame directly into MobileServer's frame store
+        frame = np.full((90, 160, 3), 88, dtype=np.uint8)
+        ok, buf = cv2.imencode('.jpg', frame)
+        assert ok
+        runtime._mobile_server._ingest_jpeg_bytes(buf.tobytes())
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if runtime.snapshot(include_frame=False)['frame_count'] >= 1:
+                break
+            time.sleep(0.05)
+
+        snap = runtime.snapshot(include_frame=False)
+        assert snap['frame_count'] >= 1
+    finally:
+        assert runtime.stop(timeout=5.0)
+
+
+
 
 
