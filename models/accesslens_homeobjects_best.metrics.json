@@ -1,68 +1,68 @@
 {
-  "timestamp": "2026-12-26T04:55:14+00:00",
-  "base_model": "runs\\train\\accesslens_homeobjects\\weights\\last.pt",
+  "timestamp": "2026-12-26T06:31:29+00:00",
+  "base_model": "models\\accesslens_homeobjects_stage1.pt",
   "dataset": "HomeObjects-3K.yaml",
-  "epochs": 25,
+  "epochs": 20,
   "imgsz": 640,
   "batch": 8,
   "device": "0",
   "gpu": "NVIDIA GeForce RTX 3050 6GB Laptop GPU",
-  "run_dir": "C:\\Users\\HARSHIL SOMISETTY\\HS\\Education\\LPU\\Academics\\SEM 5\\CSE 471 DEEP LEARNING FOR COMPUTER VISION\\CA 2 Project\\AccessLens\\runs\\train\\accesslens_homeobjects",
+  "run_dir": "C:\\Users\\HARSHIL SOMISETTY\\HS\\Education\\LPU\\Academics\\SEM 5\\CSE 471 DEEP LEARNING FOR COMPUTER VISION\\CA 2 Project\\AccessLens\\runs\\train\\accesslens_homeobjects_stage2",
   "exported_weights": "models\\accesslens_homeobjects_best.pt",
   "metrics": {
-    "precision": 0.7397,
-    "recall": 0.6681,
-    "f1": 0.7021,
-    "mAP50": 0.7281,
-    "mAP50_95": 0.5175,
+    "precision": 0.7733,
+    "recall": 0.6404,
+    "f1": 0.7006,
+    "mAP50": 0.7322,
+    "mAP50_95": 0.5225,
     "per_class": {
       "bed": {
-        "mAP50": 0.7489,
-        "mAP50_95": 0.5317
+        "mAP50": 0.6982,
+        "mAP50_95": 0.4849
       },
       "sofa": {
-        "mAP50": 0.8909,
-        "mAP50_95": 0.6601
+        "mAP50": 0.8844,
+        "mAP50_95": 0.6582
       },
       "chair": {
-        "mAP50": 0.8206,
-        "mAP50_95": 0.5973
+        "mAP50": 0.8327,
+        "mAP50_95": 0.6149
       },
       "table": {
-        "mAP50": 0.8549,
-        "mAP50_95": 0.6243
+        "mAP50": 0.8668,
+        "mAP50_95": 0.6384
       },
       "lamp": {
-        "mAP50": 0.6827,
-        "mAP50_95": 0.4569
+        "mAP50": 0.6897,
+        "mAP50_95": 0.4642
       },
       "tv": {
-        "mAP50": 0.7982,
-        "mAP50_95": 0.6415
+        "mAP50": 0.785,
+        "mAP50_95": 0.6345
       },
       "laptop": {
-        "mAP50": 0.4123,
-        "mAP50_95": 0.2698
+        "mAP50": 0.4406,
+        "mAP50_95": 0.3219
       },
       "wardrobe": {
-        "mAP50": 0.6266,
-        "mAP50_95": 0.4342
+        "mAP50": 0.6596,
+        "mAP50_95": 0.4637
       },
       "window": {
-        "mAP50": 0.7594,
-        "mAP50_95": 0.5019
+        "mAP50": 0.7514,
+        "mAP50_95": 0.4942
       },
       "door": {
-        "mAP50": 0.4793,
-        "mAP50_95": 0.327
+        "mAP50": 0.5076,
+        "mAP50_95": 0.3331
       },
       "potted plant": {
-        "mAP50": 0.7802,
-        "mAP50_95": 0.4481
+        "mAP50": 0.7886,
+        "mAP50_95": 0.4521
       },
       "photo frame": {
-        "mAP50": 0.8826,
-        "mAP50_95": 0.7168
+        "mAP50": 0.882,
+        "mAP50_95": 0.7104
       }
     }
   }

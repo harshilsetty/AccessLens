@@ -61,6 +61,8 @@ def main(argv=None):
     parser.add_argument('--workers', type=int, default=4, help='DataLoader workers')
     parser.add_argument('--device', default='0' if torch.cuda.is_available() else 'cpu')
     parser.add_argument('--lr0', type=float, default=0.002, help='Initial learning rate')
+    parser.add_argument('--hsv-v', type=float, default=0.4, help='HSV value (brightness/low-light) augmentation')
+    parser.add_argument('--copy-paste', type=float, default=0.0, help='Copy-paste augmentation probability')
     parser.add_argument('--patience', type=int, default=10, help='Early stopping patience')
     parser.add_argument('--name', default='accesslens_homeobjects', help='Run name under runs/train')
     parser.add_argument('--resume', action='store_true', help='Resume training from --model checkpoint (e.g. last.pt)')
@@ -96,9 +98,10 @@ def main(argv=None):
             patience=args.patience,
             mosaic=1.0,
             mixup=0.1,
+            copy_paste=args.copy_paste,
             hsv_h=0.015,
             hsv_s=0.7,
-            hsv_v=0.4,
+            hsv_v=args.hsv_v,
             fliplr=0.5,
             close_mosaic=max(1, min(10, args.epochs // 3)),
             project=str(PROJECT_ROOT / 'runs' / 'train'),
